@@ -12,7 +12,11 @@ from src.ingestion.garmin_client import (
     get_all_strength_training_activities,
     get_garmin_activities,
 )
-from src.ingestion.strength_training import parse_strength_training
+from src.ingestion.strength_training import (
+    label_strength_payload,
+    parse_strength_training,
+    strength_for_coach_context,
+)
 from src.notifications.formatter import format_activity_message, format_weekly_report_messages
 from src.preprocessing.activity_window import normalize_activity_window
 from src.preprocessing.coach_context import (
@@ -43,6 +47,9 @@ def test_strength_parser_uses_summary_aliases_preserves_order_and_converts_expli
     assert [item["set_type"] for item in strength["sets"]] == ["active", "rest", "active"]
     assert strength["sets"][0]["weight_kg"] == 20
     assert strength["sets"][2]["weight_kg"] == 25
+    assert strength["sets"][0]["exercise_names"] == ["Deidentified Exercise A"]
+    assert strength["sets"][0]["category"] == "Strength"
+    assert strength["sets"][2]["exercise_names"] == ["Deidentified Exercise B"]
 
 
 def test_strength_parser_derives_only_missing_counts_and_rejects_unknown_weight_units():
@@ -97,7 +104,7 @@ def test_garmin_exercise_weights_display_in_kg_and_can_be_recovered_from_saved_s
     assert recover_strength_weights({**metrics, "strength": strength}) == ("already_current", None)
 
     message = format_activity_message({"source_activity_type": "strength_training", "strength": strength}, None)
-    assert "CURL｜7.5 kg · 8 次 × 2 組" in message
+    assert "二頭彎舉｜7.5 kg · 8 次 × 2 組" in message
     assert "0 kg · 8 次 × 1 組" in message
     assert "總容量" not in message
 
@@ -153,7 +160,8 @@ def test_strength_parser_preserves_names_from_garmin_exercise_candidates():
         },
     )
 
-    assert strength["sets"][0]["exercise_names"] == ["SEATED_REAR_LATERAL_RAISE"]
+    assert strength["sets"][0]["exercise_names"] == ["坐姿反向飛鳥"]
+    assert strength["sets"][0]["category"] == "側平舉"
     assert strength["sets"][1]["exercise_names"] == []
 
 
@@ -526,6 +534,248 @@ def test_strength_backfill_baseline_rejects_non_integral_activity_ids():
         )
 
 
+def _constructed_garmin_strength_case() -> tuple[dict, dict]:
+    """Build a Garmin exerciseSets payload shaped like activity 25245807533.
+
+    This is a constructed fixture, not a download of that activity. Garmin
+    Connect showed bench press then lateral raise (15 reps, 10 kg) before
+    cat-cow and pectoral stretches (12 reps). 6×15 + 8×12 = 186 reps, and
+    14 ACTIVE sets plus one REST after each set is 28 sets. The last two
+    active sets stand in for the further sets the coach text called
+    WEIGHTED_DEAD_BUG; their order is not claimed to be the real activity.
+    """
+    plan = (
+        [("BENCH_PRESS", None, 15, 10000)] * 3
+        + [("LATERAL_RAISE", None, 15, 10000)] * 3
+        + [("STRETCH", "STRETCH_CAT_COW", 12, None)] * 3
+        + [("STRETCH", "STRETCH_PECTORAL", 12, None)] * 3
+        + [("CORE", "WEIGHTED_DEAD_BUG", 12, None)] * 2
+    )
+    sets: list[dict] = []
+    for category, name, reps, weight in plan:
+        sets.append({
+            "setType": "ACTIVE",
+            "repetitionCount": reps,
+            "weight": weight,
+            "exercises": [{"category": category, "name": name, "probability": 100}],
+        })
+        sets.append({"setType": "REST", "duration": 30, "exercises": []})
+    return {}, {"exerciseSets": sets}
+
+
+def test_constructed_strength_case_names_sets_without_merging_or_raw_keys():
+    summary, exercise_sets = _constructed_garmin_strength_case()
+    strength = parse_strength_training(summary, exercise_sets)
+
+    assert strength["total_sets"] == 28
+    assert strength["active_sets"] == 14
+    assert strength["total_reps"] == 186
+    active = [item for item in strength["sets"] if item["set_type"] == "active"]
+    assert [item["exercise_names"] for item in active[:6]] == [["臥推"]] * 3 + [["側平舉"]] * 3
+    assert active[0]["category"] == "臥推"
+    assert active[3]["category"] == "側平舉"
+    assert [item["weight_kg"] for item in active[:6]] == [10] * 6
+    assert [item["reps"] for item in active[:6]] == [15] * 6
+    assert [item["exercise_names"][0] for item in active[6:]] == (
+        ["貓牛式"] * 3 + ["胸肌伸展"] * 3 + ["負重死蟲式"] * 2
+    )
+    assert [item["weight_kg"] for item in active[6:]] == [None] * 8
+    assert [item["reps"] for item in active[6:]] == [12] * 8
+
+    message = format_activity_message(
+        {
+            "source_activity_type": "strength_training",
+            "date": "2026-11-30",
+            "strength": strength,
+        },
+        None,
+    )
+    assert "臥推｜10 kg · 15 次 × 3 組" in message
+    assert "側平舉｜10 kg · 15 次 × 3 組" in message
+    assert "未辨識動作" not in message
+    assert "× 6 組" not in message
+    assert "STRETCH_CAT_COW" not in message
+    assert "貓牛式" not in message
+
+    stale = {
+        **strength,
+        "sets": [
+            {**item, "exercise_names": [], "category": None}
+            for item in strength["sets"]
+        ],
+    }
+    refreshed = strength_for_coach_context({
+        "strength": stale,
+        "strength_raw_summary": summary,
+        "strength_raw_exercise_sets": exercise_sets,
+    })
+    assert refreshed is not None
+    refreshed_active = [item for item in refreshed["sets"] if item["set_type"] == "active"]
+    assert refreshed_active[0]["exercise_names"] == ["臥推"]
+    assert refreshed_active[3]["exercise_names"] == ["側平舉"]
+    assert refreshed_active[0]["weight_kg"] == 10
+    assert refreshed["total_reps"] == 186
+
+    context = build_deterministic_coach_context(
+        normalize_activity_window([{
+            "activity_id": 25245807533,
+            "type": "strength_training",
+            "date": "2026-11-30",
+            "duration": 45,
+            "raw_data": {
+                "training_stress_score": 20,
+                "strength": stale,
+                "strength_sets_available": True,
+                "strength_raw_summary": summary,
+                "strength_raw_exercise_sets": exercise_sets,
+            },
+        }]),
+        today="2026-12-02",
+    )
+    session = context["weekly_analysis"][0]["sessions"][0]
+    session_active = [
+        item for item in session["strength"]["sets"] if item["set_type"] == "active"
+    ]
+    assert [item["exercise_names"] for item in session_active] == (
+        [["臥推"]] * 3
+        + [["側平舉"]] * 3
+        + [["貓牛式"]] * 3
+        + [["胸肌伸展"]] * 3
+        + [["負重死蟲式"]] * 2
+    )
+    assert [item["weight_kg"] for item in session_active[:6]] == [10] * 6
+    assert [item["weight_kg"] for item in session_active[6:]] == [None] * 8
+    rendered = json.dumps(session["strength"], ensure_ascii=False)
+    for raw_key in (
+        "BENCH_PRESS",
+        "LATERAL_RAISE",
+        "STRETCH_CAT_COW",
+        "STRETCH_PECTORAL",
+        "WEIGHTED_DEAD_BUG",
+    ):
+        assert raw_key not in rendered
+    assert session["strength"]["active_sets"] == 14
+    assert session["strength"]["total_reps"] == 186
+    coach_input = label_strength_payload(session["strength"])
+    assert "STRETCH_CAT_COW" not in json.dumps(coach_input, ensure_ascii=False)
+
+
+def test_strength_name_resolution_keeps_every_concrete_name_and_ranks_categories():
+    named = parse_strength_training({}, {"exerciseSets": [{
+        "setType": "ACTIVE",
+        "repetitionCount": 8,
+        "exerciseName": "SQUAT",
+        "exercises": [
+            {"category": "SQUAT", "name": "BACK_SQUAT", "probability": 20},
+            {"category": "LUNGE", "name": "WALKING_LUNGE", "probability": 90},
+        ],
+    }]})
+    assert named["sets"][0]["exercise_names"] == ["背蹲", "行走弓步"]
+
+    category_only = parse_strength_training({}, {"exerciseSets": [{
+        "setType": "ACTIVE",
+        "repetitionCount": 8,
+        "exercises": [
+            {"category": "SQUAT", "name": None, "probability": 10},
+            {"category": "BENCH_PRESS", "name": "", "probability": 80},
+        ],
+    }]})
+    assert category_only["sets"][0]["exercise_names"] == ["臥推"]
+
+    set_level_name = parse_strength_training({}, {"exerciseSets": [{
+        "setType": "ACTIVE",
+        "exerciseName": "DEADLIFT",
+        "category": "SQUAT",
+        "repetitionCount": 5,
+        "weight": 60000,
+        "exercises": [{"category": "BENCH_PRESS", "name": None, "probability": 99}],
+    }]})
+    assert set_level_name["sets"][0]["exercise_names"] == ["硬舉"]
+    assert set_level_name["sets"][0]["weight_kg"] == 60
+
+    unknown_only = parse_strength_training({}, {"exerciseSets": [{
+        "setType": "ACTIVE",
+        "exercises": [{"category": "UNKNOWN", "name": None}],
+    }]})
+    assert unknown_only["sets"][0]["exercise_names"] == []
+    assert unknown_only["sets"][0]["category"] is None
+
+    stored_keys = label_strength_payload({
+        "sets": [{
+            "exercise_names": ["STRETCH_CAT_COW", "WEIGHTED_DEAD_BUG"],
+            "category": "STRETCH",
+            "reps": 12,
+            "weight_kg": None,
+        }]
+    })
+    rendered = json.dumps(stored_keys, ensure_ascii=False)
+    assert stored_keys["sets"][0]["exercise_names"] == ["貓牛式", "負重死蟲式"]
+    assert stored_keys["sets"][0]["category"] == "伸展"
+    assert "STRETCH_CAT_COW" not in rendered
+    assert "WEIGHTED_DEAD_BUG" not in rendered
+
+
+def test_strength_message_does_not_merge_unresolved_sets_with_the_same_load():
+    message = format_activity_message(
+        {
+            "source_activity_type": "strength_training",
+            "strength": {
+                "total_sets": 2,
+                "total_reps": 30,
+                "total_volume_kg": None,
+                "sets": [
+                    {
+                        "set_type": "active",
+                        "exercise_names": [],
+                        "category": None,
+                        "reps": 15,
+                        "weight_kg": 10,
+                    },
+                    {
+                        "set_type": "active",
+                        "exercise_names": [],
+                        "category": None,
+                        "reps": 15,
+                        "weight_kg": 10,
+                    },
+                ],
+            },
+        },
+        None,
+    )
+    assert message.count("未辨識動作｜10 kg · 15 次 × 1 組") == 2
+    assert "× 2 組" not in message
+
+    labeled = format_activity_message(
+        {
+            "source_activity_type": "strength_training",
+            "strength": {
+                "sets": [
+                    {
+                        "set_type": "active",
+                        "exercise_names": [],
+                        "category": "BENCH_PRESS",
+                        "reps": 15,
+                        "weight_kg": 10,
+                    },
+                    {
+                        "set_type": "active",
+                        "exercise_names": ["STRETCH_CAT_COW"],
+                        "category": "STRETCH",
+                        "reps": 12,
+                        "weight_kg": 10,
+                    },
+                ],
+            },
+        },
+        None,
+    )
+    assert "臥推｜10 kg · 15 次 × 1 組" in labeled
+    assert "貓牛式｜10 kg · 12 次 × 1 組" in labeled
+    assert "BENCH_PRESS" not in labeled
+    assert "STRETCH_CAT_COW" not in labeled
+
+
 def test_all_three_coaching_prompts_define_strength_guardrails():
     for prompt_name in ("activity_coach.md", "weekly_coach.md", "coach.md"):
         prompt = Path("prompts") / prompt_name
@@ -533,3 +783,5 @@ def test_all_three_coaching_prompts_define_strength_guardrails():
         assert "strength_training" in contents
         assert "不得" in contents
         assert "不是 0" in contents
+    activity_prompt = (Path("prompts") / "activity_coach.md").read_text(encoding="utf-8")
+    assert "沒有記錄外加重量" in activity_prompt

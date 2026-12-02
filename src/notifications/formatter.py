@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+from src.preprocessing.strength_exercise_labels import display_exercise_identity
 from src.notifications.constants import LINE_SAFE_TEXT_LENGTH
 from src.notifications.text_utils import utf16_length
 
@@ -423,20 +424,32 @@ def _format_strength_messages(
         volume = _weekly_number(strength.get("total_volume_kg"), digits=2)
         if volume is not None:
             lines.append(f"總容量：{volume} kg")
-        weighted_sets: dict[tuple[str, int, str], int] = {}
-        for item in strength.get("sets") or []:
+        grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for position, item in enumerate(strength.get("sets") or []):
             if not isinstance(item, Mapping) or item.get("set_type") != "active":
                 continue
             weight = _weekly_number(item.get("weight_kg"), digits=4)
             if weight is None:
                 continue
-            names = " / ".join(item.get("exercise_names") or []) or "未辨識動作"
-            key = (names, item.get("reps", 0), weight)
-            weighted_sets[key] = weighted_sets.get(key, 0) + 1
-        if weighted_sets:
+            identity = display_exercise_identity(item.get("exercise_names"), item.get("category"))
+            reps = item.get("reps", 0)
+            if identity is None:
+                key = ("unresolved", position)
+                label = "未辨識動作"
+            else:
+                key = ("resolved", identity, reps, weight)
+                label = identity
+            bucket = grouped.get(key)
+            if bucket is None:
+                grouped[key] = {"label": label, "reps": reps, "weight": weight, "count": 1}
+            else:
+                bucket["count"] += 1
+        if grouped:
             lines.extend(["", "🏋 肌力重量"])
-            for (names, reps, weight), count in weighted_sets.items():
-                lines.append(f"• {names}｜{weight} kg · {reps} 次 × {count} 組")
+            for bucket in grouped.values():
+                lines.append(
+                    f"• {bucket['label']}｜{bucket['weight']} kg · {bucket['reps']} 次 × {bucket['count']} 組"
+                )
     if week is not None and week.get("derived_training_load") is not None:
         lines.extend(["", "📊 本週累積", f"訓練負荷：{_format_load(week.get('derived_training_load'))}"])
     url = _garmin_activity_url(activity.get("activity_id"))

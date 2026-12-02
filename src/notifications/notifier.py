@@ -34,6 +34,7 @@ from src.notifications.constants import (
 )
 from src.notifications.formatter import format_activity_coach_messages
 from src.notifications.line_client import LineSendResult, send_push_messages
+from src.preprocessing.strength_training import label_strength_payload
 from src.services.ai_report_resolution import (
     ActivityPersistenceUnavailable,
     AIReportSpec,
@@ -401,9 +402,13 @@ class _NotificationRun:
         *,
         garmin_activity_id: int,
     ) -> AIReportSpec:
+        activity = candidate.activity
+        strength = activity.get("strength")
+        if isinstance(strength, dict):
+            activity = {**activity, "strength": label_strength_payload(strength)}
         input_json = jsonable(
             {
-                "activity": candidate.activity,
+                "activity": activity,
                 "activity_week": _week_facts(candidate.week),
                 "recent_training_weeks": [
                     _week_facts(week)
