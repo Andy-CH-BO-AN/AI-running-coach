@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from src.preprocessing.activity_policy import should_skip_short_cycling
+from src.preprocessing.strength_training import strength_for_coach_context
 
 ZONE_RANGE = range(1, 6)
 
@@ -702,6 +703,7 @@ def _processed_activity_projection(
     processed_running_efficiency: Mapping[str, Any] | None,
     processed_swimming_efficiency: Mapping[str, Any] | None,
     processed_cycling_efficiency: Mapping[str, Any] | None,
+    coach_strength: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     distance_km = _number(item.get("distance"))
     projection: dict[str, Any] = {
@@ -758,10 +760,8 @@ def _processed_activity_projection(
         projection["cycling_efficiency"] = _thaw_json(
             processed_cycling_efficiency
         )
-    if processed_activity_type == "strength_training":
-        strength = raw_data.get("strength")
-        if isinstance(strength, Mapping):
-            projection["strength"] = _thaw_json(_freeze_json(strength))
+    if processed_activity_type == "strength_training" and coach_strength is not None:
+        projection["strength"] = _thaw_json(_freeze_json(coach_strength))
     return _freeze_json(projection)
 
 
@@ -912,6 +912,7 @@ def _normalized_activity(
         if processed_activity_type == "cycling"
         else None
     )
+    coach_strength = strength_for_coach_context(raw_data) if is_strength else None
     processed_projection = _processed_activity_projection(
         item,
         raw_data,
@@ -922,6 +923,7 @@ def _normalized_activity(
         processed_running_efficiency=processed_running_efficiency,
         processed_swimming_efficiency=processed_swimming_efficiency,
         processed_cycling_efficiency=processed_cycling_efficiency,
+        coach_strength=coach_strength,
     )
 
     return NormalizedActivity(
@@ -1024,9 +1026,7 @@ def _normalized_activity(
             else None
         ),
         strength=(
-            _freeze_json(raw_data.get("strength"))
-            if is_strength and isinstance(raw_data.get("strength"), Mapping)
-            else None
+            _freeze_json(coach_strength) if coach_strength is not None else None
         ),
         strength_sets_available=(
             bool(raw_data.get("strength_sets_available")) if is_strength else False
