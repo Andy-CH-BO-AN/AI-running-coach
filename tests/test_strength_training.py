@@ -785,3 +785,120 @@ def test_all_three_coaching_prompts_define_strength_guardrails():
         assert "不是 0" in contents
     activity_prompt = (Path("prompts") / "activity_coach.md").read_text(encoding="utf-8")
     assert "沒有記錄外加重量" in activity_prompt
+
+
+def _weighted_set(index: int, weight_kg: float | None, reps: int, *, set_type: str = "active") -> dict:
+    return {
+        "set_index": index,
+        "set_type": set_type,
+        "exercise_names": ["Deidentified Exercise"],
+        "category": None,
+        "reps": reps,
+        "weight_kg": weight_kg,
+        "duration_sec": 30.0,
+    }
+
+
+def _strength_session_context(strength: dict) -> dict:
+    context = build_deterministic_coach_context(
+        normalize_activity_window(
+            [{
+                "activity_id": 9,
+                "type": "strength_training",
+                "date": "2026-08-19",
+                "duration": 55,
+                "raw_data": {
+                    "training_stress_score": 25,
+                    "strength": strength,
+                    "strength_sets_available": True,
+                },
+            }]
+        ),
+        today="2026-08-20",
+    )
+    return context
+
+
+def test_strength_coach_context_compute_missing_volume_from_weighted_active_sets():
+    # Squat 30x14, 80x11, 90x8, 90x8; a bodyweight row with no weight; a rest set.
+    # Expected by hand: 420 + 880 + 720 + 720 = 2740 kg; the unweighted and rest sets add nothing.
+    sets = [
+        _weighted_set(1, 30.0, 14),
+        _weighted_set(2, None, 0, set_type="rest"),
+        _weighted_set(3, 80.0, 11),
+        _weighted_set(4, 90.0, 8),
+        _weighted_set(5, 90.0, 8),
+        _weighted_set(6, None, 24),
+    ]
+    strength = {"total_sets": 6, "active_sets": 5, "total_reps": 65, "total_volume_kg": None, "sets": sets}
+
+    context = _strength_session_context(strength)
+
+    session = context["weekly_analysis"][0]["sessions"][0]
+    assert session["strength"]["total_volume_kg"] == 2740
+    assert session["strength"]["sets"] == sets
+    assert context["cross_training"]["strength_training"]["total_volume_kg"] == 2740
+    assert "總容量：2740 kg" in format_activity_message(session, None)
+
+
+def test_strength_coach_context_keep_garmin_volume_over_computed_volume():
+    strength = {
+        "total_sets": 1,
+        "active_sets": 1,
+        "total_reps": 10,
+        "total_volume_kg": 123.4,
+        "sets": [_weighted_set(1, 30.0, 10)],
+    }
+
+    session = _strength_session_context(strength)["weekly_analysis"][0]["sessions"][0]
+
+    assert session["strength"]["total_volume_kg"] == 123.4
+
+
+def test_strength_coach_context_leave_volume_null_when_no_active_set_has_a_weight():
+    strength = {
+        "total_sets": 2,
+        "active_sets": 1,
+        "total_reps": 24,
+        "total_volume_kg": None,
+        "sets": [_weighted_set(1, None, 24), _weighted_set(2, 20.0, 10, set_type="rest")],
+    }
+
+    session = _strength_session_context(strength)["weekly_analysis"][0]["sessions"][0]
+
+    assert session["strength"]["total_volume_kg"] is None
+    assert "總容量" not in format_activity_message(session, None)
+
+
+def test_strength_coach_context_leave_volume_null_for_the_coach_when_computation_fails(monkeypatch):
+    from src.preprocessing import strength_training
+
+    def broken(_sets):
+        raise RuntimeError("unexpected set shape")
+
+    monkeypatch.setattr(strength_training, "derive_total_volume_kg", broken)
+    strength = {
+        "total_sets": 1,
+        "active_sets": 1,
+        "total_reps": 10,
+        "total_volume_kg": None,
+        "sets": [_weighted_set(1, 30.0, 10)],
+    }
+
+    session = _strength_session_context(strength)["weekly_analysis"][0]["sessions"][0]
+
+    assert session["strength"]["total_volume_kg"] is None
+
+
+def test_activity_prompt_lets_the_model_estimate_volume_only_when_code_returns_null():
+    activity_prompt = (Path("prompts") / "activity_coach.md").read_text(encoding="utf-8")
+    assert "`total_volume_kg` 為 `null`" in activity_prompt
+    assert "依各組重量與次數估算" in activity_prompt
+
+
+def test_volume_is_not_computed_from_a_weighted_set_with_unusable_reps():
+    from src.preprocessing.strength_training import derive_total_volume_kg
+
+    assert derive_total_volume_kg([_weighted_set(1, 30.0, 10), {**_weighted_set(2, 30.0, 10), "reps": "ten"}]) is None
+    assert derive_total_volume_kg([{**_weighted_set(1, 30.0, 10), "weight_kg": -5}]) is None
+    assert derive_total_volume_kg(None) is None

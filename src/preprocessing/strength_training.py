@@ -276,6 +276,39 @@ def _volume_kg(summary: Any) -> float | None:
     return _weight_kg({"weight": raw, "weightUnit": unit})
 
 
+def derive_total_volume_kg(sets: Any) -> float | None:
+    """Sum ``weight_kg x reps`` over active sets with a recorded external weight.
+
+    Used only when Garmin does not report a session volume. Rest and unknown
+    sets are skipped. An active set whose ``weight_kg`` is ``None`` has no
+    recorded external load (bodyweight, stretching) and adds nothing. Weight
+    is taken as recorded per set; dumbbell or single-leg sets are not doubled.
+
+    Returns ``None`` when no active set has a recorded weight, or when an
+    active set with a weight holds a value that is not a finite, non-negative
+    number, so callers report volume as unavailable instead of a misleading 0.
+    """
+    if isinstance(sets, (str, bytes, bytearray)) or not isinstance(sets, Sequence):
+        return None
+    total = 0.0
+    weighted_sets = 0
+    for item in sets:
+        if not isinstance(item, Mapping) or item.get("set_type") != "active":
+            continue
+        raw_weight = item.get("weight_kg")
+        if raw_weight is None:
+            continue
+        weight = _number(raw_weight)
+        reps = _integer(item.get("reps"))
+        if weight is None or reps is None:
+            return None
+        total += weight * reps
+        weighted_sets += 1
+    if weighted_sets == 0 or not math.isfinite(total):
+        return None
+    return round(total, 2)
+
+
 def parse_strength_training(
     summary: Any,
     exercise_sets: Any,
@@ -349,6 +382,26 @@ def _is_garmin_exercise_payload(payload: Any) -> bool:
 
 
 def strength_for_coach_context(raw_data: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Project strength for coaching and fill a missing volume from the sets.
+
+    Garmin's own volume always wins. Without it, ``total_volume_kg`` is
+    computed by :func:`derive_total_volume_kg`. If that cannot produce a value,
+    or fails unexpectedly, the volume stays ``None``; the activity coach prompt
+    treats ``None`` as the signal to let the model estimate it from the sets.
+    """
+    strength = _strength_projection_for_coach(raw_data)
+    if strength is None or strength.get("total_volume_kg") is not None:
+        return strength
+    try:
+        derived = derive_total_volume_kg(strength.get("sets"))
+    except Exception:  # never let a volume bug break the coaching pipeline
+        return strength
+    if derived is None:
+        return strength
+    return {**strength, "total_volume_kg": derived}
+
+
+def _strength_projection_for_coach(raw_data: Mapping[str, Any]) -> dict[str, Any] | None:
     """Project strength for coaching, recovering names from saved Garmin sets.
 
     Stored ``strength`` can predate name resolution and therefore have empty
