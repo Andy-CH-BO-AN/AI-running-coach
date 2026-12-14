@@ -284,9 +284,10 @@ def derive_total_volume_kg(sets: Any) -> float | None:
     recorded external load (bodyweight, stretching) and adds nothing. Weight
     is taken as recorded per set; dumbbell or single-leg sets are not doubled.
 
-    Returns ``None`` when no active set has a recorded weight, or when an
-    active set with a weight holds a value that is not a finite, non-negative
-    number, so callers report volume as unavailable instead of a misleading 0.
+    Returns ``None`` when no active set has a recorded weight, when an active
+    set with a weight holds a value that is not a finite, non-negative number,
+    or when a set with a positive weight has 0 reps (Garmin omitted the count),
+    so callers report volume as unavailable instead of a misleading partial.
     """
     if isinstance(sets, (str, bytes, bytearray)) or not isinstance(sets, Sequence):
         return None
@@ -301,6 +302,10 @@ def derive_total_volume_kg(sets: Any) -> float | None:
         weight = _number(raw_weight)
         reps = _integer(item.get("reps"))
         if weight is None or reps is None:
+            return None
+        if weight > 0 and reps == 0:
+            # Normalization stores a missing repetitionCount as 0, so a
+            # weighted set with 0 reps cannot be told apart from unknown reps.
             return None
         total += weight * reps
         weighted_sets += 1

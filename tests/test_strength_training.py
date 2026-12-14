@@ -902,3 +902,19 @@ def test_volume_is_not_computed_from_a_weighted_set_with_unusable_reps():
     assert derive_total_volume_kg([_weighted_set(1, 30.0, 10), {**_weighted_set(2, 30.0, 10), "reps": "ten"}]) is None
     assert derive_total_volume_kg([{**_weighted_set(1, 30.0, 10), "weight_kg": -5}]) is None
     assert derive_total_volume_kg(None) is None
+
+
+def test_volume_is_unknown_when_a_weighted_set_has_no_recorded_reps():
+    # Garmin omitted repetitionCount; normalization stores it as 0 reps.
+    strength = parse_strength_training(
+        {},
+        [
+            {"setType": "ACTIVE", "weight": 30000, "repetitionCount": 10},
+            {"setType": "ACTIVE", "weight": 30000},
+        ],
+    )
+    assert strength["sets"][1]["reps"] == 0
+
+    session = _strength_session_context(strength)["weekly_analysis"][0]["sessions"][0]
+
+    assert session["strength"]["total_volume_kg"] is None
