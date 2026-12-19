@@ -282,7 +282,7 @@ class CoachTests(unittest.TestCase):
         sleep_mock.assert_not_called()
 
     def test_current_models_bound_output_and_use_medium_thinking(self):
-        for model_name in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.7-flash"):
+        for model_name in ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"):
             with self.subTest(model=model_name):
                 generated = Mock(return_value=types.SimpleNamespace(text='{"headline": "report"}'))
                 fake_client = types.SimpleNamespace(
@@ -302,7 +302,12 @@ class CoachTests(unittest.TestCase):
                     },
                 )
 
-    def test_vertex_hydrogen_uses_global_resource_and_host(self):
+    def test_vertex_global_models_use_global_resource_and_host(self):
+        for model_name in ("gemini-helium", "gemini-4-hydrogen"):
+            with self.subTest(model=model_name):
+                self._assert_vertex_global_request(model_name)
+
+    def _assert_vertex_global_request(self, model_name):
         generated = Mock(return_value=types.SimpleNamespace(text='{"headline": "report"}'))
         fake_client = types.SimpleNamespace(
             vertexai=True,
@@ -312,13 +317,13 @@ class CoachTests(unittest.TestCase):
             os.environ,
             {"GOOGLE_CLOUD_PROJECT": "demo-project", "GOOGLE_CLOUD_LOCATION": "asia-southeast1"},
         ):
-            report = coach._generate_content_with_retries("gemini-4-hydrogen", "prompt")
+            report = coach._generate_content_with_retries(model_name, "prompt")
             self.assertEqual(os.environ["GOOGLE_CLOUD_LOCATION"], "asia-southeast1")
 
         self.assertEqual(report, {"headline": "report"})
         self.assertEqual(
             generated.call_args.kwargs["model"],
-            "projects/demo-project/locations/global/publishers/google/models/gemini-4-hydrogen",
+            f"projects/demo-project/locations/global/publishers/google/models/{model_name}",
         )
         self.assertEqual(
             generated.call_args.kwargs["config"]["http_options"]["base_url"],
@@ -341,10 +346,10 @@ class CoachTests(unittest.TestCase):
         self.assertEqual(report, {"headline": "fallback report"})
         self.assertEqual(
             [request.kwargs["model"] for request in generated.call_args_list],
-            ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.7-flash"],
+            ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"],
         )
 
-    def test_vertex_hydrogen_without_project_falls_back_without_invalid_request(self):
+    def test_vertex_global_models_without_project_fall_back_without_invalid_request(self):
         generated = Mock(return_value=types.SimpleNamespace(text='{"headline": "fallback report"}'))
         fake_client = types.SimpleNamespace(
             vertexai=True,

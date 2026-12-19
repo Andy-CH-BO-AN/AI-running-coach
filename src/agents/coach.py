@@ -18,12 +18,14 @@ PROMPT_PATH = Path("prompts/coach.md")
 DEFAULT_GOAL_PATH = Path("prompts/goal.md")
 OUTPUT_DIR = Path("output")
 MODEL_FALLBACKS = (
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.7-flash",
 )
 MAX_RETRIES_PER_MODEL = 3
 RETRY_BACKOFF_SECONDS = 1
+# Models that Vertex AI requests must address through the global endpoint.
+VERTEX_GLOBAL_MODELS = ("gemini-helium", "gemini-4-hydrogen")
 MODEL_REQUEST_TIMEOUT_MS = 300_000
 MODEL_MAX_OUTPUT_TOKENS = 65_536
 MODEL_THINKING_LEVEL = "medium"
@@ -296,7 +298,7 @@ def _generation_config(model_name: str) -> Dict[str, Any]:
         "response_mime_type": "application/json",
         "max_output_tokens": MODEL_MAX_OUTPUT_TOKENS,
     }
-    if model_name.startswith(("gemini-3", "gemini-4")):
+    if model_name.startswith(("gemini-3", "gemini-4", "gemini-helium")):
         config["thinking_config"] = {
             "thinking_level": MODEL_THINKING_LEVEL,
         }
@@ -356,12 +358,12 @@ def _generate_content_with_retries(model_name: str, full_prompt: str) -> Dict[st
             model_client = _get_genai_client()
             request_model = model_name
             config = _generation_config(model_name)
-            if model_name == "gemini-4-hydrogen" and getattr(model_client, "vertexai", False):
-                # Hydrogen isn't available on regional endpoints or every API
-                # key's default route. Specify both the global resource and host.
+            if model_name in VERTEX_GLOBAL_MODELS and getattr(model_client, "vertexai", False):
+                # These models aren't assumed to be on regional endpoints or every
+                # API key's default route. Specify both the global resource and host.
                 project = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
                 if not project:
-                    raise ValueError("GOOGLE_CLOUD_PROJECT is required for Hydrogen on Vertex AI")
+                    raise ValueError(f"GOOGLE_CLOUD_PROJECT is required for {model_name} on Vertex AI")
                 request_model = f"projects/{project}/locations/global/publishers/google/models/{model_name}"
                 config["http_options"] = {"base_url": "https://aiplatform.googleapis.com/"}
             response = model_client.models.generate_content(
