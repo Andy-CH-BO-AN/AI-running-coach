@@ -282,7 +282,8 @@ class CoachTests(unittest.TestCase):
         sleep_mock.assert_not_called()
 
     def test_current_models_bound_output_and_use_medium_thinking(self):
-        for model_name in ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"):
+        # Includes a model name the code has never seen, as the model watch may add one.
+        for model_name in (*coach.MODEL_FALLBACKS, "gemini-9-unreleased"):
             with self.subTest(model=model_name):
                 generated = Mock(return_value=types.SimpleNamespace(text='{"headline": "report"}'))
                 fake_client = types.SimpleNamespace(
@@ -303,7 +304,7 @@ class CoachTests(unittest.TestCase):
                 )
 
     def test_vertex_global_models_use_global_resource_and_host(self):
-        for model_name in ("gemini-helium", "gemini-4-hydrogen"):
+        for model_name in coach.VERTEX_GLOBAL_MODELS:
             with self.subTest(model=model_name):
                 self._assert_vertex_global_request(model_name)
 
@@ -346,8 +347,14 @@ class CoachTests(unittest.TestCase):
         self.assertEqual(report, {"headline": "fallback report"})
         self.assertEqual(
             [request.kwargs["model"] for request in generated.call_args_list],
-            ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"],
+            list(coach.MODEL_FALLBACKS),
         )
+
+    def test_fallback_chain_policy(self):
+        # Kept at three models at most; the primary routes via Vertex AI global.
+        self.assertLessEqual(len(coach.MODEL_FALLBACKS), 3)
+        self.assertEqual(len(set(coach.MODEL_FALLBACKS)), len(coach.MODEL_FALLBACKS))
+        self.assertIn(coach.MODEL_FALLBACKS[0], coach.VERTEX_GLOBAL_MODELS)
 
     def test_vertex_global_models_without_project_fall_back_without_invalid_request(self):
         generated = Mock(return_value=types.SimpleNamespace(text='{"headline": "fallback report"}'))
@@ -355,14 +362,18 @@ class CoachTests(unittest.TestCase):
             vertexai=True,
             models=types.SimpleNamespace(generate_content=generated),
         )
-        with patch.object(coach, "client", fake_client), patch.dict(
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("global-model", "regional-model"),
+        ), patch.object(
+            coach, "VERTEX_GLOBAL_MODELS", ("global-model",),
+        ), patch.dict(
             os.environ, {"GOOGLE_CLOUD_PROJECT": ""},
         ):
             report = coach.coach(data=[])
 
         self.assertEqual(report, {"headline": "fallback report"})
         generated.assert_called_once()
-        self.assertEqual(generated.call_args.kwargs["model"], "gemini-3.8-flash")
+        self.assertEqual(generated.call_args.kwargs["model"], "regional-model")
         self.assertNotIn("http_options", generated.call_args.kwargs["config"])
 
     def test_gemini_2_5_generation_omits_gemini_3_thinking_level(self):

@@ -1,0 +1,143 @@
+name: Gemini Model Watch
+
+on:
+  schedule:
+    # 台灣時間每天 10:00（UTC+8）
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      max_input_price:
+        description: "Max paid input price, USD per 1M tokens"
+        default: "2.0"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: gemini-model-watch
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    env:
+      # PRs opened with the default GITHUB_TOKEN do not trigger the tests
+      # workflow; set MODEL_WATCH_TOKEN (a PAT) so they do.
+      GH_TOKEN: ${{ secrets.MODEL_WATCH_TOKEN || github.token }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          token: ${{ secrets.MODEL_WATCH_TOKEN || github.token }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: List models already proposed
+        id: proposed
+        run: |
+          # Open or closed PRs from this workflow; a closed one means the swap was
+          # rejected, so the scan moves on to the next candidate instead.
+          models=$(gh pr list --state all --limit 300 --json headRefName --jq \
+            '[.[].headRefName | select(test("^feat/use-.+-as-primary-model$"))
+              | sub("^feat/use-"; "") | sub("-as-primary-model$"; "")] | join(",")')
+          echo "models=$models" >> "$GITHUB_OUTPUT"
+
+      - name: Scan Gemini model versions and pricing
+        id: scan
+        env:
+          MAX_INPUT_PRICE: ${{ inputs.max_input_price || '2.0' }}
+          SKIP_MODELS: ${{ steps.proposed.outputs.models }}
+        run: >-
+          python -m src.scripts.check_gemini_models
+          --apply
+          --max-input-price "$MAX_INPUT_PRICE"
+          --skip-models "$SKIP_MODELS"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Run coach tests on the swapped chain
+        if: steps.scan.outputs.model != ''
+        run: python -m pytest -q tests/test_coach.py tests/test_check_gemini_models.py
+
+      - name: Smoke test the new model
+        id: smoke
+        if: steps.scan.outputs.model != ''
+        continue-on-error: true
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GOOGLE_GENAI_USE_VERTEXAI: "true"
+          GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}
+          MODEL: ${{ steps.scan.outputs.model }}
+        run: python -m src.scripts.check_gemini_models --smoke-test "$MODEL"
+
+      - name: Open pull request
+        if: steps.scan.outputs.model != ''
+        env:
+          MODEL: ${{ steps.scan.outputs.model }}
+          PRICE: ${{ steps.scan.outputs.price }}
+          RELEASED: ${{ steps.scan.outputs.released }}
+          OTHERS: ${{ steps.scan.outputs.others }}
+          OLD_CHAIN: ${{ steps.scan.outputs.old_chain }}
+          NEW_CHAIN: ${{ steps.scan.outputs.new_chain }}
+          SMOKE: ${{ steps.smoke.outcome }}
+        run: |
+          BRANCH="feat/use-${MODEL}-as-primary-model"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add src/agents/coach.py README.md
+          git commit -m "FEATURE: use ${MODEL} as the primary coach model" \
+            -m "Gemini Model Watch found ${MODEL}, released on Vertex AI on ${RELEASED}, at \$${PRICE} per 1M input tokens (paid tier, highest listed rate)." \
+            -m "Chain: ${OLD_CHAIN} -> ${NEW_CHAIN}. Live smoke test: ${SMOKE}."
+          git push -u origin "$BRANCH"
+
+          draft=""
+          if [ "$SMOKE" = "success" ]; then
+            smoke_note="✅ Live smoke test against Vertex AI passed."
+          else
+            smoke_note="⚠️ Live smoke test against Vertex AI failed; see the workflow log. Opened as draft."
+            draft="--draft"
+          fi
+          others_note=""
+          if [ -n "$OTHERS" ]; then
+            others_note="Other new eligible models (not proposed): ${OTHERS}"
+          fi
+
+          body=$(cat <<EOF
+          ## Summary
+          Gemini Model Watch found a new text model, \`${MODEL}\`, released on Vertex AI on ${RELEASED} (newer than the current primary model) and priced at \$${PRICE} per 1M input tokens (paid tier; promos and long-context tiers counted at their highest rate).
+
+          ## What changed
+          - Model chain: ${OLD_CHAIN} → ${NEW_CHAIN} (newest 3 models; the oldest is dropped).
+          - \`${MODEL}\` routes through the Vertex AI global endpoint.
+
+          ## Validation
+          - \`tests/test_coach.py\` passed in the watch workflow.
+          - ${smoke_note}
+
+          ${others_note}
+
+          Sources: https://docs.cloud.google.com/gemini/platform/models/model-versions and https://ai.google.dev/gemini-api/docs/pricing
+          EOF
+          )
+          gh pr create $draft --base main --head "$BRANCH" \
+            --title "FEATURE: use ${MODEL} as the primary coach model" \
+            --body "$body"
+
+      - name: Fail when a chain model is retiring
+        if: always() && steps.scan.outputs.retiring != ''
+        env:
+          RETIRING: ${{ steps.scan.outputs.retiring }}
+        run: |
+          echo "::error title=Gemini model retiring::${RETIRING}"
+          exit 1
