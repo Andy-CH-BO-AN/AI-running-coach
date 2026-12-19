@@ -109,7 +109,7 @@ Gemini client 支援：
 - `GEMINI_API_KEY`
 - Vertex AI / ADC：搭配 `GOOGLE_CLOUD_PROJECT`、`GOOGLE_CLOUD_LOCATION`
 
-活動分析、週報與一般教練分析依序使用 `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.7-flash`。Vertex AI 的 Hydrogen 請求需要 `GOOGLE_CLOUD_PROJECT`，並固定指向 `global`；備援模型沿用原本區域設定。
+活動分析、週報與一般教練分析依序使用 `gemini-helium` → `gemini-4-hydrogen` → `gemini-3.8-flash`。Vertex AI 的 Helium 與 Hydrogen 請求需要 `GOOGLE_CLOUD_PROJECT`，並固定指向 `global`；備援模型沿用原本區域設定。
 
 Gemini client 不會因為單純 import pipeline 就被建立；只有真正進 AI generation boundary 才需要 provider credentials。
 
