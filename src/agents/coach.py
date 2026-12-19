@@ -29,6 +29,8 @@ VERTEX_GLOBAL_MODELS = ("gemini-helium", "gemini-4-hydrogen")
 MODEL_REQUEST_TIMEOUT_MS = 300_000
 MODEL_MAX_OUTPUT_TOKENS = 65_536
 MODEL_THINKING_LEVEL = "medium"
+# Models older than Gemini 3 do not accept thinking_level.
+LEGACY_MODEL_PREFIXES = ("gemini-1", "gemini-2")
 
 
 def _env_flag(name: str) -> bool:
@@ -298,12 +300,14 @@ def _generation_config(model_name: str) -> Dict[str, Any]:
         "response_mime_type": "application/json",
         "max_output_tokens": MODEL_MAX_OUTPUT_TOKENS,
     }
-    if model_name.startswith(("gemini-3", "gemini-4", "gemini-helium")):
+    if model_name.startswith(LEGACY_MODEL_PREFIXES):
+        config["temperature"] = 0
+    else:
+        # Newer models (including ones swapped in by the model watch) take a
+        # thinking level instead of temperature.
         config["thinking_config"] = {
             "thinking_level": MODEL_THINKING_LEVEL,
         }
-    else:
-        config["temperature"] = 0
     return config
 
 

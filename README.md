@@ -109,7 +109,9 @@ Gemini client 支援：
 - `GEMINI_API_KEY`
 - Vertex AI / ADC：搭配 `GOOGLE_CLOUD_PROJECT`、`GOOGLE_CLOUD_LOCATION`
 
-活動分析、週報與一般教練分析依序使用 `gemini-helium` → `gemini-4-hydrogen` → `gemini-3.8-flash`。Vertex AI 的 Helium 與 Hydrogen 請求需要 `GOOGLE_CLOUD_PROJECT`，並固定指向 `global`；備援模型沿用原本區域設定。
+活動分析、週報與一般教練分析依序使用 `gemini-helium` → `gemini-4-hydrogen` → `gemini-3.8-flash`。Vertex AI 上列於 `VERTEX_GLOBAL_MODELS` 的模型需要 `GOOGLE_CLOUD_PROJECT`，並固定指向 `global`；其餘備援模型沿用原本區域設定。
+
+`Gemini Model Watch` workflow 每天掃描 [Gemini API 定價頁](https://ai.google.dev/gemini-api/docs/pricing)，若出現新的文字模型且付費輸入價 ≤ $2 / 1M tokens（限時優惠或長 context 分級以最高價計），會自動發 PR 把它設為主模型並移除最後一個，讓備援鏈維持最新的 3 個模型，並先實際呼叫一次新模型做 smoke test（失敗則發 draft PR）。已見過的模型記在 `src/agents/known_gemini_models.json`。若要讓自動 PR 觸發 `tests` CI，請設定 `MODEL_WATCH_TOKEN` secret（具 contents / pull-requests 寫入權限的 PAT）；用預設 `GITHUB_TOKEN` 建立的 PR 不會觸發其他 workflow。Repo 設定需開啟 “Allow GitHub Actions to create and approve pull requests”。
 
 Gemini client 不會因為單純 import pipeline 就被建立；只有真正進 AI generation boundary 才需要 provider credentials。
 
