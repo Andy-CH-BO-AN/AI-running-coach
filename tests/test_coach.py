@@ -483,3 +483,50 @@ class CoachTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActivitySupplementPromptTest(unittest.TestCase):
+    def _context(self):
+        return {
+            "meta": {"today": "2026-07-26"},
+            "weekly_analysis": [
+                {"sessions": [{"activity_id": 11, "source_activity_type": "running"}]}
+            ],
+        }
+
+    def test_supplement_keeps_only_fields_missing_from_deterministic_context(self):
+        record = {
+            "activity_id": 11,
+            "type": "running",
+            "distance_km": 5.0,
+            "avg_hr": 150,
+            "max_hr": 181.0,
+            "advanced_metrics": {"power_avg": 250.04, "avg_swolf": float("nan")},
+            "splits": "[{'split_index': 1, 'pace': '4:00 /km', 'power_avg': 410.0, "
+            "'average_heart_rate': 170.0, 'max_heart_rate': 178.0}]",
+        }
+        older = {"activity_id": 99, "type": "running", "max_hr": 170.0}
+
+        supplement = coach._activity_supplement_for_prompt([record, older], self._context())
+
+        self.assertEqual(
+            supplement,
+            {
+                "11": {
+                    "max_hr": 181.0,
+                    "power_avg_w": 250.0,
+                    "splits": [{"split_index": 1, "power_avg_w": 410.0, "max_hr": 178.0}],
+                }
+            },
+        )
+
+    def test_prompt_with_deterministic_context_omits_full_raw_dump(self):
+        record = {"activity_id": 11, "type": "running", "max_hr": 181.0,
+                  "splits": [{"split_index": 1, "pace": "4:00 /km", "power_avg": 410.0}]}
+
+        prompt = coach._build_context([record], None, "", goal_text="goal",
+                                      deterministic_context=self._context())
+
+        self.assertIn('"power_avg_w": 410.0', prompt)
+        self.assertNotIn("4:00 /km", prompt)
+        self.assertNotIn('"type": "running"', prompt)
