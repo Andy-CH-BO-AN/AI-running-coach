@@ -43,7 +43,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest
 
-      - name: Scan Gemini pricing for new models
+      - name: Scan Gemini model versions and pricing
         id: scan
         env:
           MAX_INPUT_PRICE: ${{ inputs.max_input_price || '2.0' }}
@@ -88,6 +88,7 @@ jobs:
         env:
           MODEL: ${{ steps.scan.outputs.model }}
           PRICE: ${{ steps.scan.outputs.price }}
+          RELEASED: ${{ steps.scan.outputs.released }}
           OTHERS: ${{ steps.scan.outputs.others }}
           OLD_CHAIN: ${{ steps.scan.outputs.old_chain }}
           NEW_CHAIN: ${{ steps.scan.outputs.new_chain }}
@@ -97,9 +98,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
           git switch -c "$BRANCH"
-          git add src/agents/coach.py src/agents/known_gemini_models.json README.md
+          git add src/agents/coach.py README.md
           git commit -m "FEATURE: use ${MODEL} as the primary coach model" \
-            -m "Gemini Model Watch found ${MODEL} on the Gemini API pricing page at \$${PRICE} per 1M input tokens (paid tier, highest listed rate)." \
+            -m "Gemini Model Watch found ${MODEL}, released on Vertex AI on ${RELEASED}, at \$${PRICE} per 1M input tokens (paid tier, highest listed rate)." \
             -m "Chain: ${OLD_CHAIN} -> ${NEW_CHAIN}. Live smoke test: ${SMOKE}."
           git push -u origin "$BRANCH"
 
@@ -112,17 +113,16 @@ jobs:
           fi
           others_note=""
           if [ -n "$OTHERS" ]; then
-            others_note="Other new eligible models (recorded as known, not proposed): ${OTHERS}"
+            others_note="Other new eligible models (not proposed): ${OTHERS}"
           fi
 
           body=$(cat <<EOF
           ## Summary
-          Gemini Model Watch found a new text model, \`${MODEL}\`, priced at \$${PRICE} per 1M input tokens (paid tier; promos and long-context tiers counted at their highest rate).
+          Gemini Model Watch found a new text model, \`${MODEL}\`, released on Vertex AI on ${RELEASED} (newer than the current primary model) and priced at \$${PRICE} per 1M input tokens (paid tier; promos and long-context tiers counted at their highest rate).
 
           ## What changed
           - Model chain: ${OLD_CHAIN} → ${NEW_CHAIN} (newest 3 models; the oldest is dropped).
           - \`${MODEL}\` routes through the Vertex AI global endpoint.
-          - Recorded every model on the pricing page in \`known_gemini_models.json\`.
 
           ## Validation
           - \`tests/test_coach.py\` passed in the watch workflow.
@@ -130,9 +130,17 @@ jobs:
 
           ${others_note}
 
-          Source: https://ai.google.dev/gemini-api/docs/pricing
+          Sources: https://docs.cloud.google.com/gemini/platform/models/model-versions and https://ai.google.dev/gemini-api/docs/pricing
           EOF
           )
           gh pr create $draft --base main --head "$BRANCH" \
             --title "FEATURE: use ${MODEL} as the primary coach model" \
             --body "$body"
+
+      - name: Fail when a chain model is retiring
+        if: always() && steps.scan.outputs.retiring != ''
+        env:
+          RETIRING: ${{ steps.scan.outputs.retiring }}
+        run: |
+          echo "::error title=Gemini model retiring::${RETIRING}"
+          exit 1

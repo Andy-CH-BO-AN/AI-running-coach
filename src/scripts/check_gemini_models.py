@@ -1,43 +1,50 @@
-"""Find newly priced Gemini text models and swap one in as the primary coach model.
+"""Find new affordable Gemini text models and swap one in as the primary coach model.
 
-The Gemini models API does not expose prices, so this reads the public pricing
-page (Markdown export). A model is a candidate when:
+Two public pages are read:
 
-- its ID is a general text model (not Live, TTS, image, embedding, ...),
-- the highest paid-tier input price on the page is <= ``--max-input-price`` USD
-  per 1M tokens (time-limited promos and long-context tiers count at their
-  highest listed price), and
-- the ID is not already in ``known_gemini_models.json`` or ``MODEL_FALLBACKS``.
+- Vertex AI model versions (release and retirement dates of GA models on the
+  platform the coach calls). The HTML page is used because its Markdown export
+  lags behind new releases.
+- Gemini API pricing (Markdown export), since no API exposes prices.
 
-With ``--apply`` the chosen model becomes the primary model, the chain is kept
-at the newest three models (the last one is dropped), and every model ID on the
-page is recorded as known so later runs do not propose it again once the change
-is merged.
+A model is a candidate when it is listed (not retired) on the versions page,
+was released after the current primary model, is a general text model (not
+Live, TTS, image, embedding, ...), and its highest paid-tier input price is
+<= ``--max-input-price`` USD per 1M tokens (time-limited promos and
+long-context tiers count at their highest listed price).
+
+With ``--apply`` the newest candidate becomes the primary model and the chain is
+kept at the newest three models (the last one is dropped).
+
+Independently, models in the chain that are retired, missing from the versions
+page, or due to retire within ``--retirement-warning-days`` are reported.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import html
 import re
 import sys
 import urllib.request
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing.md.txt"
+VERSIONS_URL = "https://docs.cloud.google.com/gemini/platform/models/model-versions?hl=en"
 COACH_PATH = Path("src/agents/coach.py")
-KNOWN_MODELS_PATH = Path("src/agents/known_gemini_models.json")
 README_PATH = Path("README.md")
 MAX_FALLBACK_MODELS = 3
 DEFAULT_MAX_INPUT_PRICE = 2.0
+DEFAULT_RETIREMENT_WARNING_DAYS = 30
 
 # Model IDs containing any of these are not general text-generation models
 # (speech, image, video, music, embedding or other special-purpose models).
 EXCLUDED_ID_PARTS = (
     "live", "tts", "transcribe", "audio", "translate", "image", "banana",
     "imagen", "veo", "omni", "lyria", "genie", "embedding", "robotics",
-    "decision", "computer-use",
+    "decision", "computer-use", "cyber",
 )
 
 _SECTION_SPLIT = re.compile(r"^## ", re.M)
@@ -47,12 +54,31 @@ _INPUT_PRICE_CELL = re.compile(
 )
 # A dollar amount that is not a per-minute audio/video rate.
 _DOLLAR = re.compile(r"\$(\d+(?:\.\d+)?)(?![\d.]|\s*/\s*min)")
+_TABLE = re.compile(r"<table.*?</table>", re.S)
+_ROW = re.compile(r"<tr.*?</tr>", re.S)
+_CELL = re.compile(r"<t[hd][^>]*>(.*?)</t[hd]>", re.S)
+_DATE = re.compile(r"[A-Z][a-z]+ \d{1,2}, \d{4}")
 
 
 @dataclass(frozen=True)
 class PricedModel:
     model_id: str
     input_price: float | None
+
+
+@dataclass(frozen=True)
+class ModelVersion:
+    model_id: str
+    release_date: date | None
+    retirement_date: date | None
+    retired: bool
+
+
+@dataclass(frozen=True)
+class Candidate:
+    model_id: str
+    release_date: date
+    input_price: float
 
 
 def parse_pricing(markdown: str) -> list[PricedModel]:
@@ -70,33 +96,94 @@ def parse_pricing(markdown: str) -> list[PricedModel]:
     return models
 
 
+def _cell_text(cell_html: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", cell_html))).strip()
+
+
+def _first_date(text: str) -> date | None:
+    match = _DATE.search(text)
+    return datetime.strptime(match.group(0), "%B %d, %Y").date() if match else None
+
+
+def parse_versions(page_html: str) -> dict[str, ModelVersion]:
+    """Read every model-version table; the "Recommended upgrade" table lists retired models."""
+    versions: dict[str, ModelVersion] = {}
+    for table in _TABLE.findall(page_html):
+        rows = [[_cell_text(c) for c in _CELL.findall(row)] for row in _ROW.findall(table)]
+        if not rows or len(rows[0]) < 3 or rows[0][0] != "Model ID":
+            continue
+        retired = "Recommended upgrade" in rows[0]
+        for cells in rows[1:]:
+            if len(cells) < 3 or not cells[0]:
+                continue
+            model_id = cells[0].rstrip("*\\ ")
+            versions[model_id] = ModelVersion(
+                model_id=model_id,
+                release_date=_first_date(cells[1]),
+                # "Month D, YYYY or later" is the earliest retirement date; it is
+                # still the date to warn about.
+                retirement_date=_first_date(cells[2]),
+                retired=retired,
+            )
+    return versions
+
+
 def is_text_model(model_id: str) -> bool:
     lowered = model_id.lower()
     # The ID ends up in a branch name and PR title, so accept plain IDs only.
     if not re.fullmatch(r"gemini-[a-z0-9][a-z0-9.\-]*", lowered):
         return False
-    return not any(
-        part in lowered for part in EXCLUDED_ID_PARTS
-    )
+    return not any(part in lowered for part in EXCLUDED_ID_PARTS)
 
 
 def find_candidates(
+    versions: dict[str, ModelVersion],
     priced: list[PricedModel],
-    known: set[str],
     current_chain: tuple[str, ...],
     max_input_price: float,
-) -> list[PricedModel]:
-    """Eligible new models, best first: highest price, then page order (newest first)."""
-    eligible = [
-        m for m in priced
-        if m.model_id not in known
-        and m.model_id not in current_chain
-        and m.input_price is not None
-        and m.input_price <= max_input_price
-        and is_text_model(m.model_id)
-    ]
-    order = {m.model_id: i for i, m in enumerate(eligible)}
-    return sorted(eligible, key=lambda m: (-m.input_price, order[m.model_id]))
+    today: date,
+) -> list[Candidate]:
+    """Eligible models released after the primary, newest first, then highest price."""
+    primary = versions.get(current_chain[0])
+    if primary is None or primary.release_date is None:
+        raise ValueError(
+            f"Primary model {current_chain[0]} has no release date on the model versions page"
+        )
+    prices = {m.model_id: m.input_price for m in priced}
+    candidates = []
+    for version in versions.values():
+        price = prices.get(version.model_id)
+        if (
+            not version.retired
+            and not (version.retirement_date and version.retirement_date <= today)
+            and version.release_date is not None
+            and version.release_date > primary.release_date
+            and version.model_id not in current_chain
+            and is_text_model(version.model_id)
+            and price is not None
+            and price <= max_input_price
+        ):
+            candidates.append(Candidate(version.model_id, version.release_date, price))
+    return sorted(candidates, key=lambda c: (c.release_date, c.input_price), reverse=True)
+
+
+def retirement_warnings(
+    versions: dict[str, ModelVersion],
+    chain: tuple[str, ...],
+    today: date,
+    warning_days: int,
+) -> list[str]:
+    """Describe chain models that are retired, unlisted or retiring soon."""
+    warnings = []
+    for model_id in chain:
+        version = versions.get(model_id)
+        if version is None:
+            warnings.append(f"{model_id} is not listed on the model versions page")
+        elif version.retired:
+            warnings.append(f"{model_id} is retired")
+        elif version.retirement_date and version.retirement_date <= today + timedelta(days=warning_days):
+            warnings.append(f"{model_id} retires on {version.retirement_date.isoformat()}")
+    return warnings
 
 
 def _read_tuple(source: str, name: str) -> tuple[str, ...]:
@@ -139,7 +226,7 @@ def update_readme(readme: str, old_chain: tuple[str, ...], new_chain: tuple[str,
     return readme.replace(_chain_text(old_chain), _chain_text(new_chain))
 
 
-def fetch_pricing(url: str = PRICING_URL) -> str:
+def fetch(url: str) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": "gemini-model-watch"})
     with urllib.request.urlopen(request, timeout=60) as response:
         return response.read().decode("utf-8")
@@ -167,14 +254,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--max-input-price", type=float, default=DEFAULT_MAX_INPUT_PRICE,
                         help="USD per 1M input tokens (paid tier).")
+    parser.add_argument("--retirement-warning-days", type=int, default=DEFAULT_RETIREMENT_WARNING_DAYS,
+                        help="Warn when a chain model retires within this many days.")
     parser.add_argument("--pricing-file", help="Read pricing Markdown from a file instead of the web.")
-    parser.add_argument("--apply", action="store_true",
-                        help="Edit coach.py, README.md and the known-model list.")
-    parser.add_argument("--seed", action="store_true",
-                        help="Record every model on the page as known without changing the chain.")
+    parser.add_argument("--versions-file", help="Read model versions HTML from a file instead of the web.")
+    parser.add_argument("--today", type=date.fromisoformat, help="Override today's date (YYYY-MM-DD).")
+    parser.add_argument("--apply", action="store_true", help="Edit coach.py and README.md.")
     parser.add_argument("--github-output", help="Append key=value results to this file.")
     parser.add_argument("--smoke-test", metavar="MODEL", help="Call MODEL once and exit.")
     return parser.parse_args(argv)
+
+
+def _read(path: str | None, url: str) -> str:
+    return Path(path).read_text(encoding="utf-8") if path else fetch(url)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -183,29 +275,42 @@ def main(argv: list[str] | None = None) -> int:
         smoke_test(args.smoke_test)
         return 0
 
-    markdown = Path(args.pricing_file).read_text(encoding="utf-8") if args.pricing_file else fetch_pricing()
-    priced = parse_pricing(markdown)
-    if not priced:
-        print("No models parsed from the pricing page; its format may have changed.", file=sys.stderr)
+    priced = parse_pricing(_read(args.pricing_file, PRICING_URL))
+    versions = parse_versions(_read(args.versions_file, VERSIONS_URL))
+    if not priced or not versions:
+        print("Could not parse the pricing or model versions page; its format may have changed.",
+              file=sys.stderr)
         return 1
 
-    known = set(json.loads(KNOWN_MODELS_PATH.read_text(encoding="utf-8"))) if KNOWN_MODELS_PATH.exists() else set()
-    page_ids = {m.model_id for m in priced}
-    if args.seed:
-        KNOWN_MODELS_PATH.write_text(json.dumps(sorted(known | page_ids), indent=2) + "\n", encoding="utf-8")
-        print(f"Recorded {len(page_ids)} models as known.")
-        return 0
-
     coach_source = COACH_PATH.read_text(encoding="utf-8")
-    candidates = find_candidates(priced, known, read_chain(coach_source), args.max_input_price)
+    chain = read_chain(coach_source)
+    today = args.today or datetime.now(timezone.utc).date()
+    warnings = retirement_warnings(versions, chain, today, args.retirement_warning_days)
+    for warning in warnings:
+        print(f"Retirement warning: {warning}", file=sys.stderr)
+    outputs = {"retiring": "; ".join(warnings), "model": ""}
+
+    try:
+        candidates = find_candidates(versions, priced, chain, args.max_input_price, today)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        _write_outputs(args.github_output, outputs)
+        return 1
+
     if not candidates:
-        print(f"No new Gemini text model with input <= ${args.max_input_price:.2f}/1M tokens.")
-        _write_outputs(args.github_output, {"model": ""})
+        print(f"No Gemini text model newer than {chain[0]} with input <= ${args.max_input_price:.2f}/1M tokens.")
+        _write_outputs(args.github_output, outputs)
         return 0
 
     chosen = candidates[0]
-    others = ", ".join(f"{m.model_id} (${m.input_price:.2f})" for m in candidates[1:])
-    outputs = {"model": chosen.model_id, "price": f"{chosen.input_price:.2f}", "others": others}
+    outputs.update({
+        "model": chosen.model_id,
+        "price": f"{chosen.input_price:.2f}",
+        "released": chosen.release_date.isoformat(),
+        "others": ", ".join(
+            f"{c.model_id} ({c.release_date.isoformat()}, ${c.input_price:.2f})" for c in candidates[1:]
+        ),
+    })
 
     if args.apply:
         updated, old_chain, new_chain = promote_model(coach_source, chosen.model_id)
@@ -214,7 +319,6 @@ def main(argv: list[str] | None = None) -> int:
             update_readme(README_PATH.read_text(encoding="utf-8"), old_chain, new_chain),
             encoding="utf-8",
         )
-        KNOWN_MODELS_PATH.write_text(json.dumps(sorted(known | page_ids), indent=2) + "\n", encoding="utf-8")
         outputs["old_chain"] = " → ".join(old_chain)
         outputs["new_chain"] = " → ".join(new_chain)
 

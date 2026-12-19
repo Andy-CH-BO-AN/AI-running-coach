@@ -27,6 +27,7 @@ fi
   tests/test_ai_report_resolution.py \
   tests/test_activity_coach.py \
   tests/test_coach.py \
+  tests/test_check_gemini_models.py \
   tests/test_weekly_coach.py \
   tests/test_coach_context.py \
   tests/test_db_session.py \
