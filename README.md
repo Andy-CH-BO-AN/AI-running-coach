@@ -55,7 +55,9 @@ Cloud scheduled execution 使用單一入口：
 DATABASE_MODE=cloud python -m src.scripts.run_daily_pipeline
 ```
 
-它會在同一個 Python process 內完成 migration preflight、state selection、Garmin sync、AI pipeline 與 LINE notification。
+它會在同一個 Python process 內完成 migration preflight、state selection、Garmin sync、deterministic coach context 與 LINE notification（逐筆 activity 的 AI 點評）。
+
+Cloud Daily Run **不會**產生完整 AI coach report（`output/ai_report_YYYYMMDD.json`），避免每日 LLM 成本與延遲拖住 LINE 通知；需要完整報告時改用本機手動執行 `run_pipeline.py`（見下方）或 `python -m src.scripts.generate_local_report`。
 
 | State | 進入條件 | Activity window | Neon | LINE |
 | --- | --- | ---: | --- | --- |

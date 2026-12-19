@@ -47,13 +47,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    report_path = str(result.report_path) if result.report_path is not None else "none"
+    context_path = str(result.context_path) if result.context_path is not None else "none"
     notification_status = (
         result.notification.status if result.notification is not None else "not_run"
     )
     print(
         f"Daily Run result: mode={result.mode.value}, "
-        f"report={report_path}, notification={notification_status}."
+        f"context={context_path}, notification={notification_status}."
     )
     return 0
 

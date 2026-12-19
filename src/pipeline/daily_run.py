@@ -30,7 +30,6 @@ from src.notifications.notifier import (
 from src.pipeline import runner
 from src.pipeline.activity_payloads import ActivityPayloadProvider
 from src.pipeline.goal_prompt import GoalPromptOverrides
-from src.services.artifacts import pipeline_artifact_paths
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +62,7 @@ class DailyRunBlockReason(str, Enum):
 @dataclass(frozen=True, slots=True)
 class DailyRunResult:
     mode: DailyRunMode
-    report_path: Path | None
+    context_path: Path | None
     notification: NotificationResult | None
 
 
@@ -366,19 +365,20 @@ def execute_daily_run(
                 timestamp=timestamp,
             )
 
-    report_path = runner._run_pipeline_from_payloads(
+    # Daily runs only build the deterministic context for LINE notifications;
+    # the full AI coach report is a manual run (run_pipeline.py).
+    context_path = runner._run_daily_context_from_payloads(
         timestamp=timestamp,
         raw_activities=raw_activities,
         user_data=user_data,
-        goal_overrides=goal_overrides,
     )
-    if report_path is None:
+    if context_path is None:
         result = DailyRunResult(
             mode=state.mode,
-            report_path=None,
+            context_path=None,
             notification=None,
         )
-        print(f"Daily Run: completed in {result.mode.value} mode without a report.")
+        print(f"Daily Run: completed in {result.mode.value} mode without activities.")
         return result
 
     database_access = None
@@ -390,14 +390,9 @@ def execute_daily_run(
             revoke=gate.revoke,
         )
 
-    coach_context_path = pipeline_artifact_paths(
-        timestamp,
-        processed_dir=runner.PROCESSED_DATA_DIR,
-        output_dir=runner.OUTPUT_DIR,
-    )["coach_context"]
     try:
         notification = run_daily_line_notification(
-            str(coach_context_path),
+            str(context_path),
             database=database_access,
             core_goal=goal_overrides.core_goal if goal_overrides else None,
             training_preferences=(
@@ -409,7 +404,7 @@ def execute_daily_run(
 
     result = DailyRunResult(
         mode=state.mode,
-        report_path=report_path,
+        context_path=context_path,
         notification=notification,
     )
     print(
