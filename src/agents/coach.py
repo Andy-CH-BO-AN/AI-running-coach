@@ -1,3 +1,4 @@
+import ast
 from copy import deepcopy
 import json
 import os
@@ -110,17 +111,126 @@ def _build_context(
         context_json = json.dumps(
             _sanitize_deterministic_context_for_prompt(deterministic_context),
             ensure_ascii=False,
-            indent=2,
         )
         sections.append(
             "### Deterministic Coach Context (code-calculated source of truth):\n"
             f"{context_json}"
         )
+        supplement = _activity_supplement_for_prompt(data, deterministic_context)
+        if supplement:
+            sections.append(
+                "### Processed Activity Data Reference "
+                "(only fields missing from the deterministic context, keyed by activity_id):\n"
+                f"{json.dumps(supplement, ensure_ascii=False)}"
+            )
+        return "\n\n".join(sections)
 
     data_context = json.dumps(_sanitize_processed_activity_data_for_prompt(data), ensure_ascii=False, indent=2)
     sections.append(f"### Processed Activity Data Reference:\n{data_context}")
 
     return "\n\n".join(sections)
+
+
+# Raw activity fields the deterministic Session facts do not carry. Everything
+# else in a processed record (distance, pace, HR, TE, load, splits' pace/HR/
+# cadence/stride, strength sets, zones) is already in the deterministic context.
+_SUPPLEMENT_ACTIVITY_FIELDS = {
+    "max_hr": "max_hr",
+    "advanced_metrics.power_avg": "power_avg_w",
+    "advanced_metrics.power_max": "power_max_w",
+    "advanced_metrics.elevation_gain": "elevation_gain_m",
+    "advanced_metrics.elevation_loss": "elevation_loss_m",
+    "advanced_metrics.ground_contact_time": "ground_contact_ms",
+    "advanced_metrics.vertical_oscillation": "vertical_oscillation_cm",
+    "advanced_metrics.avg_swolf": "avg_swolf",
+    "advanced_metrics.stroke_style": "stroke_style",
+    "advanced_metrics.pool_length": "pool_length_m",
+}
+_SUPPLEMENT_SPLIT_FIELDS = {
+    "power_avg": "power_avg_w",
+    "max_heart_rate": "max_hr",
+    "ground_contact_time": "ground_contact_ms",
+}
+
+
+def _flatten_record(record: Dict[str, Any], prefix: str = "") -> Dict[str, Any]:
+    flat: Dict[str, Any] = {}
+    for key, value in record.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict) and key != "strength":
+            flat.update(_flatten_record(value, f"{name}."))
+        else:
+            flat[name] = value
+    return flat
+
+
+def _present(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, float) and value != value:  # NaN from pandas
+        return False
+    return not (isinstance(value, str) and not value.strip())
+
+
+def _compact_number(value: Any) -> Any:
+    return round(value, 1) if isinstance(value, float) else value
+
+
+def _parse_splits(raw_splits: Any) -> List[Dict[str, Any]]:
+    if isinstance(raw_splits, str):
+        try:
+            raw_splits = ast.literal_eval(raw_splits)
+        except (ValueError, SyntaxError):
+            return []
+    if not isinstance(raw_splits, list):
+        return []
+    return [split for split in raw_splits if isinstance(split, dict)]
+
+
+def _activity_supplement_for_prompt(
+    data: List[Dict[str, Any]],
+    deterministic_context: Dict[str, Any],
+) -> Dict[str, Dict[str, Any]]:
+    """Keep only raw facts that the deterministic Session facts lack.
+
+    Activities outside the deterministic analysis weeks are dropped: the
+    twelve-week summary already covers longer trends.
+    """
+
+    session_ids = {
+        str(session.get("activity_id"))
+        for week in deterministic_context.get("weekly_analysis") or []
+        if isinstance(week, dict)
+        for session in week.get("sessions") or []
+        if isinstance(session, dict) and session.get("activity_id") is not None
+    }
+    supplement: Dict[str, Dict[str, Any]] = {}
+    for record in data or []:
+        if not isinstance(record, dict):
+            continue
+        activity_id = str(record.get("activity_id"))
+        if activity_id not in session_ids:
+            continue
+        flat = _flatten_record(record)
+        entry = {
+            target: _compact_number(flat[source])
+            for source, target in _SUPPLEMENT_ACTIVITY_FIELDS.items()
+            if _present(flat.get(source))
+        }
+        split_rows = []
+        for split in _parse_splits(flat.get("splits")):
+            row = {
+                target: _compact_number(split[source])
+                for source, target in _SUPPLEMENT_SPLIT_FIELDS.items()
+                if _present(split.get(source))
+            }
+            if row:
+                split_rows.append({"split_index": split.get("split_index"), **row})
+        if split_rows:
+            entry["splits"] = split_rows
+        if entry:
+            supplement[activity_id] = entry
+    return supplement
 
 
 def _sanitize_deterministic_context_for_prompt(deterministic_context: Dict[str, Any]) -> Dict[str, Any]:
