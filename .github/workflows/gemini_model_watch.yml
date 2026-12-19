@@ -43,38 +43,35 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest
 
+      - name: List models already proposed
+        id: proposed
+        run: |
+          # Open or closed PRs from this workflow; a closed one means the swap was
+          # rejected, so the scan moves on to the next candidate instead.
+          models=$(gh pr list --state all --limit 300 --json headRefName --jq \
+            '[.[].headRefName | select(test("^feat/use-.+-as-primary-model$"))
+              | sub("^feat/use-"; "") | sub("-as-primary-model$"; "")] | join(",")')
+          echo "models=$models" >> "$GITHUB_OUTPUT"
+
       - name: Scan Gemini model versions and pricing
         id: scan
         env:
           MAX_INPUT_PRICE: ${{ inputs.max_input_price || '2.0' }}
+          SKIP_MODELS: ${{ steps.proposed.outputs.models }}
         run: >-
           python -m src.scripts.check_gemini_models
           --apply
           --max-input-price "$MAX_INPUT_PRICE"
+          --skip-models "$SKIP_MODELS"
           --github-output "$GITHUB_OUTPUT"
 
-      - name: Skip models already proposed
-        id: dedupe
-        if: steps.scan.outputs.model != ''
-        env:
-          MODEL: ${{ steps.scan.outputs.model }}
-        run: |
-          branch="feat/use-${MODEL}-as-primary-model"
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          # A closed PR for this branch means the swap was rejected; do not reopen it.
-          existing=$(gh pr list --state all --head "$branch" --json number --jq 'length')
-          if [ "$existing" != "0" ]; then
-            echo "A PR for $branch already exists; skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Run coach tests on the swapped chain
-        if: steps.scan.outputs.model != '' && steps.dedupe.outputs.skip != 'true'
+        if: steps.scan.outputs.model != ''
         run: python -m pytest -q tests/test_coach.py tests/test_check_gemini_models.py
 
       - name: Smoke test the new model
         id: smoke
-        if: steps.scan.outputs.model != '' && steps.dedupe.outputs.skip != 'true'
+        if: steps.scan.outputs.model != ''
         continue-on-error: true
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
@@ -84,7 +81,7 @@ jobs:
         run: python -m src.scripts.check_gemini_models --smoke-test "$MODEL"
 
       - name: Open pull request
-        if: steps.scan.outputs.model != '' && steps.dedupe.outputs.skip != 'true'
+        if: steps.scan.outputs.model != ''
         env:
           MODEL: ${{ steps.scan.outputs.model }}
           PRICE: ${{ steps.scan.outputs.price }}
@@ -92,9 +89,9 @@ jobs:
           OTHERS: ${{ steps.scan.outputs.others }}
           OLD_CHAIN: ${{ steps.scan.outputs.old_chain }}
           NEW_CHAIN: ${{ steps.scan.outputs.new_chain }}
-          BRANCH: ${{ steps.dedupe.outputs.branch }}
           SMOKE: ${{ steps.smoke.outcome }}
         run: |
+          BRANCH="feat/use-${MODEL}-as-primary-model"
           git config user.name "github-actions[bot]"
           git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
           git switch -c "$BRANCH"

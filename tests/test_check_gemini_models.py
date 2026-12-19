@@ -153,6 +153,17 @@ def test_candidates_are_newer_than_primary_affordable_text_models_newest_first()
     assert [c.model_id for c in _candidates()] == ["gemini-5-xenon", "gemini-5-radon-flash"]
 
 
+def test_already_proposed_models_are_skipped_so_the_next_candidate_is_chosen(tmp_path, monkeypatch):
+    coach_path = tmp_path / "coach.py"
+    coach_path.write_text(COACH_SOURCE, encoding="utf-8")
+    monkeypatch.setattr(watch, "COACH_PATH", coach_path)
+
+    code, outputs = _run(tmp_path, "--skip-models", "gemini-5-xenon,gemini-helium")
+
+    assert code == 0
+    assert outputs["model"] == "gemini-5-radon-flash"
+
+
 def test_no_candidates_when_nothing_is_newer_than_the_primary():
     assert _candidates(chain=("gemini-5-argon", "gemini-helium")) == []
 

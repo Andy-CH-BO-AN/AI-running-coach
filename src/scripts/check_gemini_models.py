@@ -142,8 +142,12 @@ def find_candidates(
     current_chain: tuple[str, ...],
     max_input_price: float,
     today: date,
+    skip_models: frozenset[str] = frozenset(),
 ) -> list[Candidate]:
-    """Eligible models released after the primary, newest first, then highest price."""
+    """Eligible models released after the primary, newest first, then highest price.
+
+    ``skip_models`` are models already proposed (open or closed PRs).
+    """
     primary = versions.get(current_chain[0])
     if primary is None or primary.release_date is None:
         raise ValueError(
@@ -159,6 +163,7 @@ def find_candidates(
             and version.release_date is not None
             and version.release_date > primary.release_date
             and version.model_id not in current_chain
+            and version.model_id not in skip_models
             and is_text_model(version.model_id)
             and price is not None
             and price <= max_input_price
@@ -259,6 +264,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pricing-file", help="Read pricing Markdown from a file instead of the web.")
     parser.add_argument("--versions-file", help="Read model versions HTML from a file instead of the web.")
     parser.add_argument("--today", type=date.fromisoformat, help="Override today's date (YYYY-MM-DD).")
+    parser.add_argument("--skip-models", default="",
+                        help="Comma-separated model IDs already proposed in a PR.")
     parser.add_argument("--apply", action="store_true", help="Edit coach.py and README.md.")
     parser.add_argument("--github-output", help="Append key=value results to this file.")
     parser.add_argument("--smoke-test", metavar="MODEL", help="Call MODEL once and exit.")
@@ -291,7 +298,10 @@ def main(argv: list[str] | None = None) -> int:
     outputs = {"retiring": "; ".join(warnings), "model": ""}
 
     try:
-        candidates = find_candidates(versions, priced, chain, args.max_input_price, today)
+        candidates = find_candidates(
+            versions, priced, chain, args.max_input_price, today,
+            frozenset(m.strip() for m in args.skip_models.split(",") if m.strip()),
+        )
     except ValueError as exc:
         print(exc, file=sys.stderr)
         _write_outputs(args.github_output, outputs)
