@@ -121,7 +121,7 @@
         "date": "YYYY-MM-DD", "session_type": "string", "title": "string", "description": "string",
         "distance_km": "number | null", "duration_min": number, "target_pace": "string | null",
         "interval_distance": "string | null", "rest_time": "string | null", "rest_type": "stand | walk | jog | null",
-        "intensity": "easy | moderate | hard | rest", "key_workout": false, "weather_consideration": "string"
+        "intensity": "easy | moderate | hard | rest", "key_workout": "boolean：本週主課（間歇、節奏、長跑等關鍵課）為 true，其餘為 false", "weather_consideration": "string"
       }
     ]
   },
