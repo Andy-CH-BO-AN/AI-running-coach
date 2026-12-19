@@ -6,7 +6,10 @@ from src.pipeline.activity_payloads import ActivityPayloadProvider
 from src.pipeline.goal_prompt import GoalPromptOverrides
 from src.preprocessing.activity_window import normalize_activity_window
 from src.preprocessing.coach_context import build_deterministic_coach_context
-from src.services.artifacts import persist_pipeline_artifacts
+from src.services.artifacts import (
+    persist_daily_context_artifacts,
+    persist_pipeline_artifacts,
+)
 from src.services.report_generator import generate_coach_report
 
 RAW_DATA_DIR = Path("data/raw")
@@ -92,14 +95,13 @@ def run_pipeline(
     return str(report_path)
 
 
-def _run_pipeline_from_payloads(
+def _build_deterministic_stage(
     *,
     timestamp: str,
     raw_activities: List[Dict[str, Any]],
     user_data: Dict[str, Any],
-    goal_overrides: GoalPromptOverrides | None = None,
-) -> Path | None:
-    """Run deterministic report stages for an already-selected Activity window."""
+) -> tuple[List[Dict[str, Any]], Dict[str, Any]] | None:
+    """Normalize activities and build the deterministic coach context (no LLM)."""
 
     if not raw_activities:
         print("❌ No activities found.")
@@ -118,6 +120,54 @@ def _run_pipeline_from_payloads(
         user_data=user_data,
         today=timestamp,
     )
+    return processed_data, deterministic_context
+
+
+def _run_daily_context_from_payloads(
+    *,
+    timestamp: str,
+    raw_activities: List[Dict[str, Any]],
+    user_data: Dict[str, Any],
+) -> Path | None:
+    """Daily stage: persist only the deterministic context used by LINE notifications.
+
+    The full AI coach report is intentionally skipped here; run it manually
+    via ``run_pipeline.py`` or ``src.scripts.generate_local_report``.
+    """
+
+    stage = _build_deterministic_stage(
+        timestamp=timestamp,
+        raw_activities=raw_activities,
+        user_data=user_data,
+    )
+    if stage is None:
+        return None
+    processed_data, deterministic_context = stage
+    return persist_daily_context_artifacts(
+        timestamp=timestamp,
+        processed_data=processed_data,
+        deterministic_context=deterministic_context,
+        processed_dir=PROCESSED_DATA_DIR,
+    )
+
+
+def _run_pipeline_from_payloads(
+    *,
+    timestamp: str,
+    raw_activities: List[Dict[str, Any]],
+    user_data: Dict[str, Any],
+    goal_overrides: GoalPromptOverrides | None = None,
+) -> Path | None:
+    """Run deterministic stages plus the full AI coach report (manual runs)."""
+
+    stage = _build_deterministic_stage(
+        timestamp=timestamp,
+        raw_activities=raw_activities,
+        user_data=user_data,
+    )
+    if stage is None:
+        return None
+    processed_data, deterministic_context = stage
 
     print("🤖 Analyzing data with AI Coach...")
     response = _generate_coach_report(

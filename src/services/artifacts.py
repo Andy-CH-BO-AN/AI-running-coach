@@ -100,6 +100,20 @@ def persist_pipeline_artifacts(
     return report_path
 
 
+def persist_daily_context_artifacts(
+    timestamp: str,
+    processed_data: list[dict[str, Any]],
+    deterministic_context: dict[str, Any],
+    *,
+    processed_dir: Path = PROCESSED_DATA_DIR,
+) -> Path:
+    """Write the deterministic artifacts only; returns the coach_context path."""
+    write_processed_csv(processed_dir / f"processed_{timestamp}.csv", processed_data)
+    context_path = processed_dir / f"coach_context_{timestamp}.json"
+    write_json(context_path, deterministic_context)
+    return context_path
+
+
 def pipeline_artifact_paths(
     timestamp: str,
     *,

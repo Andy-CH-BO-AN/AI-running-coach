@@ -31,7 +31,7 @@ def test_daily_cli_passes_goal_overrides_and_prints_typed_result(
     captured = {}
     expected = DailyRunResult(
         mode=DailyRunMode.NORMAL,
-        report_path=tmp_path / "report.json",
+        context_path=tmp_path / "coach_context.json",
         notification=NotificationResult(status="done", sent=1),
     )
 
@@ -55,7 +55,7 @@ def test_daily_cli_passes_goal_overrides_and_prints_typed_result(
     assert captured["goal_overrides"].core_goal == "Half marathon under 1:45"
     assert captured["goal_overrides"].training_preferences == "Run four days per week"
     assert "mode=normal" in output.out
-    assert str(expected.report_path) in output.out
+    assert str(expected.context_path) in output.out
     assert "notification=done" in output.out
 
 

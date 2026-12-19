@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import sys
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from src.db import session as database_session
 from src.notifications.notifier import NotificationResult
 from src.pipeline import activity_payloads, daily_run
+from src.pipeline import runner as runner_module
 from src.pipeline.goal_prompt import GoalPromptOverrides
 
 
@@ -76,7 +78,7 @@ def _stub_report_pipeline(monkeypatch) -> None:
     monkeypatch.setattr(daily_run.runner, "_build_timestamp", lambda: "20260807")
     monkeypatch.setattr(
         daily_run.runner,
-        "_run_pipeline_from_payloads",
+        "_run_daily_context_from_payloads",
         lambda **_kwargs: None,
     )
 
@@ -458,11 +460,11 @@ def _prepare_runtime_loss_test(monkeypatch):
     monkeypatch.setattr(daily_run.runner, "_build_timestamp", lambda: "20260807")
     captured: dict[str, object] = {}
 
-    def pipeline_from_payloads(**kwargs):
+    def daily_context_from_payloads(**kwargs):
         captured.update(kwargs)
         return None
 
-    monkeypatch.setattr(daily_run.runner, "_run_pipeline_from_payloads", pipeline_from_payloads)
+    monkeypatch.setattr(daily_run.runner, "_run_daily_context_from_payloads", daily_context_from_payloads)
     fake_session = _FakeSession()
     monkeypatch.setattr(database_session, "SessionLocal", lambda: fake_session)
     disposed: list[bool] = []
@@ -573,16 +575,11 @@ def test_activity_persistence_loss_passes_no_database_to_notification(
         "fetch_without_database",
         lambda *_args, **_kwargs: ([{"activity_id": 75}], {}),
     )
-    report_path = tmp_path / "report.json"
+    context_path = tmp_path / "context.json"
     monkeypatch.setattr(
         daily_run.runner,
-        "_run_pipeline_from_payloads",
-        lambda **_kwargs: report_path,
-    )
-    monkeypatch.setattr(
-        daily_run,
-        "pipeline_artifact_paths",
-        lambda *_args, **_kwargs: {"coach_context": tmp_path / "context.json"},
+        "_run_daily_context_from_payloads",
+        lambda **_kwargs: context_path,
     )
     notification_database = []
 
@@ -641,16 +638,11 @@ def test_non_database_runtime_failure_propagates_without_mode_transition(monkeyp
 def test_final_result_exposes_notification_persistence_loss(monkeypatch, tmp_path):
     _stub_report_pipeline(monkeypatch)
     _migration_sequence(monkeypatch, [None])
-    report_path = tmp_path / "report.json"
+    context_path = tmp_path / "context.json"
     monkeypatch.setattr(
         daily_run.runner,
-        "_run_pipeline_from_payloads",
-        lambda **_kwargs: report_path,
-    )
-    monkeypatch.setattr(
-        daily_run,
-        "pipeline_artifact_paths",
-        lambda *_args, **_kwargs: {"coach_context": tmp_path / "context.json"},
+        "_run_daily_context_from_payloads",
+        lambda **_kwargs: context_path,
     )
 
     def notify(_path, *, database, core_goal, training_preferences):
@@ -664,7 +656,7 @@ def test_final_result_exposes_notification_persistence_loss(monkeypatch, tmp_pat
     result = daily_run.execute_daily_run()
 
     assert result.mode is daily_run.DailyRunMode.PERSISTENCE_LOSS
-    assert result.report_path == report_path
+    assert result.context_path == context_path
     assert result.notification == NotificationResult(
         status="persistence_unavailable",
         failed=1,
@@ -689,3 +681,49 @@ def test_cloud_configuration_does_not_hide_unexpected_programming_errors(monkeyp
 
     with pytest.raises(RuntimeError, match="unexpected validation bug"):
         daily_run._validate_cloud_configuration()
+
+
+def test_daily_run_notifies_from_deterministic_context_without_full_coach_report(
+    monkeypatch, tmp_path
+):
+    real_daily_context_stage = runner_module._run_daily_context_from_payloads
+    _stub_report_pipeline(monkeypatch)
+    _migration_sequence(monkeypatch, [None])
+    monkeypatch.setattr(
+        runner_module,
+        "_run_daily_context_from_payloads",
+        real_daily_context_stage,
+    )
+    monkeypatch.setattr(runner_module, "PROCESSED_DATA_DIR", tmp_path / "processed")
+    monkeypatch.setattr(runner_module, "OUTPUT_DIR", tmp_path / "output")
+
+    class _Window:
+        def processed_data(self):
+            return [{"activity_id": 1, "distance_km": 5.0}]
+
+    context = {"weekly_analysis": [{"week_start": "2026-08-03", "sessions": []}]}
+    monkeypatch.setattr(runner_module, "normalize_activity_window", lambda _raw: _Window())
+    monkeypatch.setattr(
+        runner_module,
+        "build_deterministic_coach_context",
+        lambda **_kwargs: context,
+    )
+    monkeypatch.setattr(
+        runner_module,
+        "generate_coach_report",
+        lambda **_kwargs: pytest.fail("daily run must not generate the full coach report"),
+    )
+    notified: list[dict] = []
+
+    def notify(path, *, database, core_goal, training_preferences):
+        notified.append(json.loads(Path(path).read_text(encoding="utf-8")))
+        return NotificationResult(status="done", sent=1)
+
+    monkeypatch.setattr(daily_run, "run_daily_line_notification", notify)
+
+    result = daily_run.execute_daily_run()
+
+    assert notified == [context]
+    assert result.context_path == tmp_path / "processed" / "coach_context_20260807.json"
+    assert result.notification == NotificationResult(status="done", sent=1)
+    assert not (tmp_path / "output").exists()
