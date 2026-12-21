@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from sqlalchemy.exc import OperationalError
 
+from src.agents.weekly_coach import WeeklyCoachError
 from src.pipeline import weekly_report as weekly_pipeline
 from src.scripts import run_weekly_training_report as weekly_cli
 from src.services.weekly_training_report import WeeklyTrainingReportResult
@@ -40,6 +41,41 @@ def test_weekly_cli_passes_explicit_date_and_prints_safe_result(monkeypatch, cap
     assert captured["goal_overrides"].core_goal == "10 公里 45 分鐘"
     assert captured["goal_overrides"].training_preferences == "週二游泳"
     assert "status=sent" in output.out
+
+
+def test_weekly_cli_prints_weekly_coach_error_details(monkeypatch, capsys):
+    def execute(*, today, retry_only, goal_overrides):
+        raise WeeklyCoachError(
+            "Weekly AI coach is unavailable: ClientError code=403 "
+            "status=PERMISSION_DENIED: Spend cap breached for project"
+        )
+
+    monkeypatch.setattr(weekly_cli, "execute_weekly_training_report", execute)
+
+    exit_code = weekly_cli.main([])
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert "WeeklyCoachError" in output.err
+    assert "Spend cap breached" in output.err
+    assert "code=403" in output.err
+
+
+def test_weekly_cli_redacts_secrets_in_weekly_coach_error(monkeypatch, capsys):
+    secret = "postgresql://owner:secret-password@example.invalid/coach"
+
+    def execute(*, today, retry_only, goal_overrides):
+        raise WeeklyCoachError(f"Weekly AI coach is unavailable: {secret}")
+
+    monkeypatch.setattr(weekly_cli, "execute_weekly_training_report", execute)
+
+    exit_code = weekly_cli.main([])
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert "WeeklyCoachError" in output.err
+    assert secret not in output.err
+    assert "secret-password" not in output.err
 
 
 def test_weekly_cli_hides_database_error_details(monkeypatch, capsys):

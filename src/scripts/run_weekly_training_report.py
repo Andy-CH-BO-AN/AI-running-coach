@@ -6,6 +6,8 @@ from datetime import date
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.agents.coach import sanitize_error_text
+from src.agents.weekly_coach import WeeklyCoachError
 from src.pipeline.weekly_report import execute_weekly_training_report
 from src.pipeline.goal_prompt import build_goal_prompt_overrides
 
@@ -47,6 +49,12 @@ def main(argv: list[str] | None = None) -> int:
             retry_only=args.retry_only,
             goal_overrides=goal_overrides,
         )
+    except WeeklyCoachError as exc:
+        print(
+            f"Weekly report blocked: {type(exc).__name__}: {sanitize_error_text(str(exc))}",
+            file=sys.stderr,
+        )
+        return 1
     except (ValueError, RuntimeError, SQLAlchemyError) as exc:
         print(f"Weekly report blocked: {type(exc).__name__}", file=sys.stderr)
         return 1
