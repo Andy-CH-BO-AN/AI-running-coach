@@ -59,13 +59,14 @@ _PROJECT_WIDE_PROVIDER_MARKERS = (
     "spend limit",
     "billing_disabled",
     "billing disabled",
+    "billing is disabled",
+    "billing account",
     "billing to be enabled",
     "enable billing",
     "requires billing",
     "service_disabled",
     "service disabled",
     "has not been used in project",
-    "or it is disabled",
     "api has not been enabled",
     "consumer_suspended",
     "project is suspended",
@@ -77,6 +78,7 @@ _HARD_QUOTA_MARKERS = (
     "per_day",
     "per day",
     "per-day",
+    "perday",
     "達到上限",
 )
 _TRANSIENT_RATE_MARKERS = (
@@ -372,7 +374,13 @@ def format_model_error(exc: Exception) -> str:
     if status:
         pieces.append(f"status={status}")
     message = _error_field(exc, "message") or str(exc)
-    return sanitize_error_text(f"{' '.join(pieces)}: {message}")
+    details = getattr(exc, "details", None)
+    detail_text = ""
+    if details is not None:
+        rendered_details = str(details)
+        if rendered_details and rendered_details not in message:
+            detail_text = f" details={rendered_details}"
+    return sanitize_error_text(f"{' '.join(pieces)}: {message}{detail_text}")
 
 
 def _is_project_wide_provider_error(exc: Exception) -> bool:

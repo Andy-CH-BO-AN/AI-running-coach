@@ -609,6 +609,84 @@ class CoachTests(unittest.TestCase):
         self.assertEqual(call_counts["model-b"], 1)
         sleep_mock.assert_not_called()
 
+    def test_coach_does_not_retry_daily_quota_even_with_retry_delay(self):
+        call_counts = {"model-a": 0, "model-b": 0}
+
+        def fake_generate_content(*, model, contents, **kwargs):
+            call_counts[model] += 1
+            if model == "model-a":
+                error = Exception(
+                    "429 RESOURCE_EXHAUSTED. You exceeded your current quota, "
+                    "please check your plan and billing details."
+                )
+                error.code = 429
+                error.status = "RESOURCE_EXHAUSTED"
+                error.message = (
+                    "You exceeded your current quota, please check your plan "
+                    "and billing details."
+                )
+                error.details = {
+                    "error": {
+                        "details": [
+                            {
+                                "quotaId": (
+                                    "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+                                )
+                            },
+                            {"retryDelay": "29s"},
+                        ]
+                    }
+                }
+                raise error
+            return types.SimpleNamespace(text='{"headline": "fallback report"}')
+
+        fake_client = types.SimpleNamespace(
+            models=types.SimpleNamespace(generate_content=fake_generate_content)
+        )
+
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("model-a", "model-b")
+        ), patch.object(coach.time, "sleep") as sleep_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        self.assertEqual(report, {"headline": "fallback report"})
+        self.assertEqual(call_counts["model-a"], 1)
+        self.assertEqual(call_counts["model-b"], 1)
+        sleep_mock.assert_not_called()
+
+    def test_coach_stops_fallback_when_billing_is_disabled(self):
+        call_counts = {"model-a": 0, "model-b": 0}
+
+        def fake_generate_content(*, model, contents, **kwargs):
+            call_counts[model] += 1
+            raise Exception("403 PERMISSION_DENIED. Billing is disabled for this project.")
+
+        fake_client = types.SimpleNamespace(
+            models=types.SimpleNamespace(generate_content=fake_generate_content)
+        )
+
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("model-a", "model-b")
+        ), patch.object(coach.time, "sleep") as sleep_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        self.assertEqual(call_counts["model-a"], 1)
+        self.assertEqual(call_counts["model-b"], 0)
+        sleep_mock.assert_not_called()
+        self.assertIn("Billing is disabled", report["error"]["message"])
+
+    def test_format_model_error_includes_quota_details(self):
+        error = Exception("provider failed")
+        error.code = 429
+        error.status = "RESOURCE_EXHAUSTED"
+        error.message = "You exceeded your current quota"
+        error.details = {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}
+
+        formatted = coach.format_model_error(error)
+
+        self.assertIn("GenerateRequestsPerDayPerProjectPerModel-FreeTier", formatted)
+        self.assertIn("code=429", formatted)
+
     def test_coach_does_not_retry_quota_exhausted_without_billing_language(self):
         call_counts = {"model-a": 0, "model-b": 0}
 
