@@ -31,6 +31,55 @@ MODEL_MAX_OUTPUT_TOKENS = 65_536
 MODEL_THINKING_LEVEL = "medium"
 # Models older than Gemini 3 do not accept thinking_level.
 LEGACY_MODEL_PREFIXES = ("gemini-1", "gemini-2")
+_SECRET_ENV_NAMES = (
+    "GOOGLE_API_KEY",
+    "GEMINI_KEY",
+    "GEMINI_API_KEY",
+    "LINE_CHANNEL_ACCESS_TOKEN",
+    "NEON_DATABASE_URL",
+    "NEON_DATABASE_DIRECT_URL",
+    "DATABASE_URL",
+    "LOCAL_DATABASE_URL",
+)
+_URL_CREDENTIAL_RE = re.compile(r"(://[^:/?#\s]+:)([^@/\s]+)@")
+_KEY_VALUE_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|authorization|bearer|password)\b(\s*[:=]\s*|\s+)(\S+)"
+)
+# Project-wide provider blocks: retrying or switching models cannot succeed.
+_PROJECT_WIDE_PROVIDER_MARKERS = (
+    "spend cap",
+    "spending cap",
+    "spend limit",
+    "billing",
+    "service_disabled",
+    "service disabled",
+    "billing_disabled",
+    "has not been used in project",
+    "or it is disabled",
+    "api has not been enabled",
+    "consumer_suspended",
+    "project is suspended",
+    "達到上限",
+)
+_HARD_QUOTA_MARKERS = (
+    "quota_exceeded",
+    "daily quota",
+    "exceeded your current quota",
+    "quota exhausted",
+    "check your plan and billing",
+)
+_TRANSIENT_RATE_MARKERS = (
+    "per minute",
+    "per-minute",
+    "per second",
+    "per-second",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "high demand",
+    "try again later",
+    "retrydelay",
+)
 
 
 def _env_flag(name: str) -> bool:
@@ -266,7 +315,71 @@ def _sanitize_processed_activity_data_for_prompt(data: List[Dict[str, Any]]) -> 
     return sanitized
 
 
+def sanitize_error_text(text: str) -> str:
+    """Redact credentials that may appear in provider or transport errors."""
+    sanitized = text
+    for name in _SECRET_ENV_NAMES:
+        value = os.getenv(name, "")
+        if value and len(value) >= 6:
+            sanitized = sanitized.replace(value, "[redacted]")
+    sanitized = _URL_CREDENTIAL_RE.sub(r"\1[redacted]@", sanitized)
+    return _KEY_VALUE_SECRET_RE.sub(r"\1\2[redacted]", sanitized)
+
+
+def _error_field(exc: Exception, name: str) -> Optional[str]:
+    value = getattr(exc, name, None)
+    if value is None or value == "":
+        return None
+    return str(value)
+
+
+def _combined_error_text(exc: Exception) -> str:
+    parts = [str(exc)]
+    for name in ("message", "status", "code", "status_code"):
+        field = _error_field(exc, name)
+        if field:
+            parts.append(field)
+    details = getattr(exc, "details", None)
+    if details is not None:
+        parts.append(str(details))
+    return " ".join(parts)
+
+
+def format_model_error(exc: Exception) -> str:
+    """Return a log-safe summary of a model/SDK failure."""
+    pieces = [type(exc).__name__]
+    code = _error_field(exc, "code") or _error_field(exc, "status_code")
+    status = _error_field(exc, "status")
+    if code:
+        pieces.append(f"code={code}")
+    if status:
+        pieces.append(f"status={status}")
+    message = _error_field(exc, "message") or str(exc)
+    return sanitize_error_text(f"{' '.join(pieces)}: {message}")
+
+
+def _is_project_wide_provider_error(exc: Exception) -> bool:
+    error_message = _combined_error_text(exc).lower()
+    return any(marker in error_message for marker in _PROJECT_WIDE_PROVIDER_MARKERS)
+
+
+def _is_hard_limit_error(exc: Exception) -> bool:
+    """True when the provider has hit a non-retryable quota, billing, or cap."""
+    if _is_project_wide_provider_error(exc):
+        return True
+    error_message = _combined_error_text(exc).lower()
+    if any(marker in error_message for marker in _HARD_QUOTA_MARKERS):
+        return True
+    if "quota exceeded" in error_message and not any(
+        marker in error_message for marker in _TRANSIENT_RATE_MARKERS
+    ):
+        return _retry_delay_seconds(exc) is None
+    return False
+
+
 def _is_retryable_model_error(exc: Exception) -> bool:
+    if _is_hard_limit_error(exc):
+        return False
     error_message = str(exc).lower()
     return (
         "503" in error_message
@@ -378,8 +491,13 @@ def _generate_content_with_retries(model_name: str, full_prompt: str) -> Dict[st
             response_text = getattr(response, "text", "") or ""
             return _parse_report_json(response_text)
         except Exception as exc:
+            print(
+                f"模型 {model_name} 第 {attempt}/{MAX_RETRIES_PER_MODEL} 次失敗: "
+                f"{format_model_error(exc)}"
+            )
             should_retry = (
                 attempt < MAX_RETRIES_PER_MODEL
+                and not _is_hard_limit_error(exc)
                 and (
                     _is_retryable_model_error(exc)
                     or isinstance(exc, ReportParseError)
@@ -429,10 +547,17 @@ def coach(
                     return _generate_content_with_retries(model_name, full_prompt)
                 except Exception as vertex_exc:
                     exc = vertex_exc
+            formatted_error = format_model_error(exc)
+            if _is_project_wide_provider_error(exc):
+                print(
+                    f"所有模型皆調用失敗: {formatted_error}。"
+                    "偵測到專案層級的計費、額度或服務停用錯誤，停止切換備援模型。"
+                )
+                return _build_failure_report(formatted_error)
             if model_name == MODEL_FALLBACKS[-1]:
-                print(f"所有模型皆調用失敗: {exc}")
-                return _build_failure_report(str(exc))
-            print(f"模型 {model_name} 暫時無法使用: {exc}，準備切換備援模型...")
+                print(f"所有模型皆調用失敗: {formatted_error}")
+                return _build_failure_report(formatted_error)
+            print(f"模型 {model_name} 暫時無法使用: {formatted_error}，準備切換備援模型...")
 
     return _build_failure_report("AI 服務暫時無法連線。建議根據近期體感調整訓練量。")
 

@@ -104,8 +104,18 @@ def _generate_payload(full_prompt: str) -> tuple[str, dict[str, Any]]:
                     )
                 except Exception as vertex_error:
                     last_error = vertex_error
+            if coach_agent._is_project_wide_provider_error(last_error):
+                print(
+                    "偵測到專案層級的計費、額度或服務停用錯誤，停止切換備援模型。"
+                )
+                break
             continue
-    raise WeeklyCoachError("Weekly AI coach is unavailable") from last_error
+    detail = (
+        coach_agent.format_model_error(last_error)
+        if last_error is not None
+        else "no model error was recorded"
+    )
+    raise WeeklyCoachError(f"Weekly AI coach is unavailable: {detail}") from last_error
 
 
 def generate_weekly_report(spec: AIReportSpec) -> AIReportDraft:

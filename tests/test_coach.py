@@ -185,6 +185,31 @@ class CoachTests(unittest.TestCase):
         self.assertEqual(generate_content.call_count, 2)
         self.assertEqual(sleep_mock.call_args_list, [call(0.25)])
 
+    def test_coach_logs_retryable_error_details_before_retrying(self):
+        retryable_error = Exception(
+            "503 UNAVAILABLE. This model is currently experiencing high demand. Please try again later."
+        )
+        generate_content = Mock(
+            side_effect=[
+                retryable_error,
+                types.SimpleNamespace(text='{"headline": "recovered report"}'),
+            ]
+        )
+        fake_client = types.SimpleNamespace(models=types.SimpleNamespace(generate_content=generate_content))
+
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("primary-model",)
+        ), patch.object(
+            coach, "MAX_RETRIES_PER_MODEL", 2
+        ), patch.object(coach.time, "sleep"), patch("builtins.print") as print_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        printed = " ".join(str(call.args[0]) for call in print_mock.call_args_list)
+        self.assertEqual(report, {"headline": "recovered report"})
+        self.assertIn("Exception", printed)
+        self.assertIn("503 UNAVAILABLE", printed)
+        self.assertIn("high demand", printed)
+
     def test_coach_uses_gemini_retry_delay_when_available(self):
         retryable_error = Exception(
             "429 RESOURCE_EXHAUSTED. {'error': {'details': ["
@@ -468,6 +493,110 @@ class CoachTests(unittest.TestCase):
             http_options={"api_version": "v1", "timeout": 300_000},
             vertexai=True,
         )
+
+    def test_coach_logs_underlying_model_error_without_retrying_spend_cap(self):
+        spend_cap_error = Exception(
+            "403 PERMISSION_DENIED. {'error': {'code': 403, 'message': "
+            "'Spend cap breached for project: projects/demo for service: "
+            "aiplatform.googleapis.com', 'status': 'PERMISSION_DENIED'}}"
+        )
+        spend_cap_error.code = 403
+        spend_cap_error.status = "PERMISSION_DENIED"
+        spend_cap_error.message = (
+            "Spend cap breached for project: projects/demo for service: "
+            "aiplatform.googleapis.com"
+        )
+        generate_content = Mock(side_effect=spend_cap_error)
+        fake_client = types.SimpleNamespace(
+            models=types.SimpleNamespace(generate_content=generate_content)
+        )
+
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("model-a", "model-b")
+        ), patch.object(coach.time, "sleep") as sleep_mock, patch(
+            "builtins.print"
+        ) as print_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        printed = " ".join(str(call.args[0]) for call in print_mock.call_args_list)
+        self.assertEqual(generate_content.call_count, 1)
+        sleep_mock.assert_not_called()
+        self.assertIn("Exception", printed)
+        self.assertIn("code=403", printed)
+        self.assertIn("PERMISSION_DENIED", printed)
+        self.assertIn("Spend cap breached", printed)
+        self.assertIn("error", report)
+        self.assertIn("Spend cap breached", report["error"]["message"])
+
+    def test_coach_does_not_retry_or_fallback_on_quota_error_with_billing_language(self):
+        call_counts = {"model-a": 0, "model-b": 0}
+
+        def fake_generate_content(*, model, contents, **kwargs):
+            call_counts[model] += 1
+            if model == "model-a":
+                raise Exception(
+                    "429 RESOURCE_EXHAUSTED. You exceeded your current quota, "
+                    "please check your plan and billing details."
+                )
+            return types.SimpleNamespace(text='{"headline": "fallback report"}')
+
+        fake_client = types.SimpleNamespace(
+            models=types.SimpleNamespace(generate_content=fake_generate_content)
+        )
+
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("model-a", "model-b")
+        ), patch.object(coach.time, "sleep") as sleep_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        self.assertEqual(call_counts["model-a"], 1)
+        self.assertEqual(call_counts["model-b"], 0)
+        sleep_mock.assert_not_called()
+        self.assertIn("error", report)
+
+    def test_coach_does_not_retry_quota_exhausted_without_billing_language(self):
+        call_counts = {"model-a": 0, "model-b": 0}
+
+        def fake_generate_content(*, model, contents, **kwargs):
+            call_counts[model] += 1
+            if model == "model-a":
+                raise Exception("429 RESOURCE_EXHAUSTED. quota_exceeded: daily quota reached")
+            return types.SimpleNamespace(text='{"headline": "fallback report"}')
+
+        fake_client = types.SimpleNamespace(
+            models=types.SimpleNamespace(generate_content=fake_generate_content)
+        )
+
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("model-a", "model-b")
+        ), patch.object(coach.time, "sleep") as sleep_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        self.assertEqual(report, {"headline": "fallback report"})
+        self.assertEqual(call_counts["model-a"], 1)
+        self.assertEqual(call_counts["model-b"], 1)
+        sleep_mock.assert_not_called()
+
+    def test_coach_redacts_secrets_from_logged_model_errors(self):
+        secret = "super-secret-api-key"
+        generate_content = Mock(
+            side_effect=Exception(f"401 UNAUTHENTICATED api_key={secret}")
+        )
+        fake_client = types.SimpleNamespace(
+            models=types.SimpleNamespace(generate_content=generate_content)
+        )
+
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": secret}), patch.object(
+            coach, "client", fake_client
+        ), patch.object(coach, "MODEL_FALLBACKS", ("model-a",)), patch(
+            "builtins.print"
+        ) as print_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        printed = " ".join(str(call.args[0]) for call in print_mock.call_args_list)
+        self.assertNotIn(secret, printed)
+        self.assertNotIn(secret, report["error"]["message"])
+        self.assertIn("[redacted]", printed)
 
     def test_coach_switches_to_vertexai_after_payload_mismatch(self):
         mismatch_error = Exception(

@@ -78,6 +78,99 @@ def test_weekly_coach_rejects_oversized_analysis_before_persistence(monkeypatch,
         weekly_coach.generate_weekly_report(_spec())
 
 
+def test_weekly_coach_includes_underlying_provider_error(monkeypatch, tmp_path):
+    prompt = tmp_path / "weekly.md"
+    prompt.write_text("system prompt", encoding="utf-8")
+    monkeypatch.setattr(weekly_coach, "WEEKLY_PROMPT_PATH", prompt)
+
+    def fail(_model, _prompt):
+        error = RuntimeError("provider failed")
+        error.code = 403
+        error.status = "PERMISSION_DENIED"
+        error.message = (
+            "Spend cap breached for project: projects/demo for service: "
+            "aiplatform.googleapis.com"
+        )
+        raise error
+
+    monkeypatch.setattr(
+        weekly_coach.coach_agent,
+        "_generate_content_with_retries",
+        fail,
+    )
+    monkeypatch.setattr(
+        weekly_coach.coach_agent,
+        "MODEL_FALLBACKS",
+        ("model-a", "model-b"),
+    )
+
+    with pytest.raises(weekly_coach.WeeklyCoachError, match="Spend cap breached") as raised:
+        weekly_coach.generate_weekly_report(_spec())
+
+    assert "unavailable" in str(raised.value)
+    assert "RuntimeError" in str(raised.value)
+    assert "code=403" in str(raised.value)
+    assert "PERMISSION_DENIED" in str(raised.value)
+
+
+def test_weekly_coach_stops_fallback_after_project_wide_limit(monkeypatch, tmp_path):
+    prompt = tmp_path / "weekly.md"
+    prompt.write_text("system prompt", encoding="utf-8")
+    monkeypatch.setattr(weekly_coach, "WEEKLY_PROMPT_PATH", prompt)
+    attempted: list[str] = []
+
+    def fail(model, _prompt):
+        attempted.append(model)
+        raise RuntimeError(
+            "403 PERMISSION_DENIED. Spend cap breached for project: projects/demo"
+        )
+
+    monkeypatch.setattr(
+        weekly_coach.coach_agent,
+        "_generate_content_with_retries",
+        fail,
+    )
+    monkeypatch.setattr(
+        weekly_coach.coach_agent,
+        "MODEL_FALLBACKS",
+        ("model-a", "model-b"),
+    )
+
+    with pytest.raises(weekly_coach.WeeklyCoachError, match="Spend cap breached"):
+        weekly_coach.generate_weekly_report(_spec())
+
+    assert attempted == ["model-a"]
+
+
+def test_weekly_coach_falls_back_after_model_specific_error(monkeypatch, tmp_path):
+    prompt = tmp_path / "weekly.md"
+    prompt.write_text("system prompt", encoding="utf-8")
+    monkeypatch.setattr(weekly_coach, "WEEKLY_PROMPT_PATH", prompt)
+    attempted: list[str] = []
+
+    def generate(model, _prompt):
+        attempted.append(model)
+        if model == "model-a":
+            raise RuntimeError("404 NOT_FOUND. model is not available")
+        return _payload()
+
+    monkeypatch.setattr(
+        weekly_coach.coach_agent,
+        "_generate_content_with_retries",
+        generate,
+    )
+    monkeypatch.setattr(
+        weekly_coach.coach_agent,
+        "MODEL_FALLBACKS",
+        ("model-a", "model-b"),
+    )
+
+    draft = weekly_coach.generate_weekly_report(_spec())
+
+    assert attempted == ["model-a", "model-b"]
+    assert draft.model_name == "model-b"
+
+
 def test_weekly_coach_preserves_cross_training_on_unavailable_day(monkeypatch, tmp_path):
     prompt = tmp_path / "weekly.md"
     prompt.write_text("system prompt", encoding="utf-8")
