@@ -528,7 +528,62 @@ class CoachTests(unittest.TestCase):
         self.assertIn("error", report)
         self.assertIn("Spend cap breached", report["error"]["message"])
 
-    def test_coach_does_not_retry_or_fallback_on_quota_error_with_billing_language(self):
+    def test_coach_retries_quota_boilerplate_when_retry_delay_is_present(self):
+        retryable_error = Exception(
+            "429 RESOURCE_EXHAUSTED. You exceeded your current quota, "
+            "please check your plan and billing details. "
+            "{'retryDelay': '5s'}"
+        )
+        generate_content = Mock(
+            side_effect=[
+                retryable_error,
+                types.SimpleNamespace(text='{"headline": "recovered report"}'),
+            ]
+        )
+        fake_client = types.SimpleNamespace(
+            models=types.SimpleNamespace(generate_content=generate_content)
+        )
+
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("primary-model",)
+        ), patch.object(
+            coach, "MAX_RETRIES_PER_MODEL", 2
+        ), patch.object(coach.time, "sleep") as sleep_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        self.assertEqual(report, {"headline": "recovered report"})
+        self.assertEqual(generate_content.call_count, 2)
+        sleep_mock.assert_called_once_with(5.0)
+
+    def test_coach_retries_vertex_per_minute_quota_errors(self):
+        retryable_error = Exception(
+            "429 RESOURCE_EXHAUSTED. Quota exceeded for "
+            "aiplatform.googleapis.com/generate_content_requests_per_minute_per_project_per_base_model"
+        )
+        generate_content = Mock(
+            side_effect=[
+                retryable_error,
+                types.SimpleNamespace(text='{"headline": "recovered report"}'),
+            ]
+        )
+        fake_client = types.SimpleNamespace(
+            models=types.SimpleNamespace(generate_content=generate_content)
+        )
+
+        with patch.object(coach, "client", fake_client), patch.object(
+            coach, "MODEL_FALLBACKS", ("primary-model",)
+        ), patch.object(
+            coach, "MAX_RETRIES_PER_MODEL", 2
+        ), patch.object(
+            coach, "RETRY_BACKOFF_SECONDS", 0.25
+        ), patch.object(coach.time, "sleep") as sleep_mock:
+            report = coach.coach(data=[{"activity_id": 1}])
+
+        self.assertEqual(report, {"headline": "recovered report"})
+        self.assertEqual(generate_content.call_count, 2)
+        sleep_mock.assert_called_once_with(0.25)
+
+    def test_coach_does_not_retry_quota_boilerplate_without_retry_delay(self):
         call_counts = {"model-a": 0, "model-b": 0}
 
         def fake_generate_content(*, model, contents, **kwargs):
@@ -549,10 +604,10 @@ class CoachTests(unittest.TestCase):
         ), patch.object(coach.time, "sleep") as sleep_mock:
             report = coach.coach(data=[{"activity_id": 1}])
 
+        self.assertEqual(report, {"headline": "fallback report"})
         self.assertEqual(call_counts["model-a"], 1)
-        self.assertEqual(call_counts["model-b"], 0)
+        self.assertEqual(call_counts["model-b"], 1)
         sleep_mock.assert_not_called()
-        self.assertIn("error", report)
 
     def test_coach_does_not_retry_quota_exhausted_without_billing_language(self):
         call_counts = {"model-a": 0, "model-b": 0}
@@ -597,6 +652,16 @@ class CoachTests(unittest.TestCase):
         self.assertNotIn(secret, printed)
         self.assertNotIn(secret, report["error"]["message"])
         self.assertIn("[redacted]", printed)
+
+    def test_sanitize_error_text_redacts_bearer_and_query_credentials(self):
+        sanitized = coach.sanitize_error_text(
+            "Authorization: Bearer ya29.secret-token-value "
+            "https://example.invalid/v1?key=abc123secret"
+        )
+
+        self.assertNotIn("ya29.secret-token-value", sanitized)
+        self.assertNotIn("abc123secret", sanitized)
+        self.assertIn("[redacted]", sanitized)
 
     def test_coach_switches_to_vertexai_after_payload_mismatch(self):
         mismatch_error = Exception(

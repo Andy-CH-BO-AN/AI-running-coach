@@ -61,3 +61,63 @@ def test_activity_coach_rejects_analysis_outside_compact_contract(monkeypatch: p
 
     with pytest.raises(activity_coach.ActivityCoachError, match="unavailable"):
         activity_coach.generate_activity_report(_spec())
+
+
+def test_activity_coach_includes_underlying_provider_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(_model, _prompt):
+        error = RuntimeError("provider failed")
+        error.code = 403
+        error.status = "PERMISSION_DENIED"
+        error.message = "Spend cap breached for project: projects/demo"
+        raise error
+
+    monkeypatch.setattr(activity_coach.coach_agent, "MODEL_FALLBACKS", ("model-a", "model-b"))
+    monkeypatch.setattr(activity_coach.coach_agent, "_generate_content_with_retries", fail)
+
+    with pytest.raises(activity_coach.ActivityCoachError, match="Spend cap breached") as raised:
+        activity_coach.generate_activity_report(_spec())
+
+    assert "unavailable" in str(raised.value)
+    assert "code=403" in str(raised.value)
+
+
+def test_activity_coach_stops_fallback_after_project_wide_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempted: list[str] = []
+
+    def fail(model, _prompt):
+        attempted.append(model)
+        raise RuntimeError("403 PERMISSION_DENIED. Spend cap breached for project: projects/demo")
+
+    monkeypatch.setattr(activity_coach.coach_agent, "MODEL_FALLBACKS", ("model-a", "model-b"))
+    monkeypatch.setattr(activity_coach.coach_agent, "_generate_content_with_retries", fail)
+
+    with pytest.raises(activity_coach.ActivityCoachError, match="Spend cap breached"):
+        activity_coach.generate_activity_report(_spec())
+
+    assert attempted == ["model-a"]
+
+
+def test_activity_coach_falls_back_after_model_specific_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    analysis = (
+        "本次課表的快段配速維持穩定，後段沒有明顯掉速，心率隨強度逐步上升但恢復段仍能回落，顯示主課完成品質良好。"
+        "這種在控制下累積的速度耐力，能支持目前 10 公里目標所需的配速經濟性。明天安排輕鬆跑或休息，若雙腿沉重則優先睡眠與補水，再進入下一堂品質課。"
+    ) * 3
+    attempted: list[str] = []
+
+    def generate(model, _prompt):
+        attempted.append(model)
+        if model == "model-a":
+            raise RuntimeError("404 NOT_FOUND. model is not available")
+        return {"analysis": analysis}
+
+    monkeypatch.setattr(activity_coach.coach_agent, "MODEL_FALLBACKS", ("model-a", "model-b"))
+    monkeypatch.setattr(activity_coach.coach_agent, "_generate_content_with_retries", generate)
+
+    report = activity_coach.generate_activity_report(_spec())
+
+    assert attempted == ["model-a", "model-b"]
+    assert report.model_name == "model-b"

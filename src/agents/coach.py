@@ -43,36 +43,50 @@ _SECRET_ENV_NAMES = (
 )
 _URL_CREDENTIAL_RE = re.compile(r"(://[^:/?#\s]+:)([^@/\s]+)@")
 _KEY_VALUE_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|authorization|bearer|password)\b(\s*[:=]\s*|\s+)(\S+)"
+    r"(?i)\b(api[_-]?key|access[_-]?token|password)\b(\s*[:=]\s*|\s+)(\S+)"
+)
+_AUTHORIZATION_SECRET_RE = re.compile(
+    r"(?i)\b(authorization)\s*[:=]\s*(?:bearer\s+)?\S+"
+)
+_BEARER_SECRET_RE = re.compile(r"(?i)\bbearer\s+\S+")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:key|api[_-]?key|access[_-]?token)=)[^&\s]+"
 )
 # Project-wide provider blocks: retrying or switching models cannot succeed.
 _PROJECT_WIDE_PROVIDER_MARKERS = (
     "spend cap",
     "spending cap",
     "spend limit",
-    "billing",
+    "billing_disabled",
+    "billing disabled",
+    "billing to be enabled",
+    "enable billing",
+    "requires billing",
     "service_disabled",
     "service disabled",
-    "billing_disabled",
     "has not been used in project",
     "or it is disabled",
     "api has not been enabled",
     "consumer_suspended",
     "project is suspended",
-    "達到上限",
 )
 _HARD_QUOTA_MARKERS = (
     "quota_exceeded",
     "daily quota",
-    "exceeded your current quota",
     "quota exhausted",
-    "check your plan and billing",
+    "per_day",
+    "per day",
+    "per-day",
+    "達到上限",
 )
 _TRANSIENT_RATE_MARKERS = (
     "per minute",
     "per-minute",
+    "per_minute",
+    "perminute",
     "per second",
     "per-second",
+    "per_second",
     "rate limit",
     "rate_limit",
     "too many requests",
@@ -323,6 +337,9 @@ def sanitize_error_text(text: str) -> str:
         if value and len(value) >= 6:
             sanitized = sanitized.replace(value, "[redacted]")
     sanitized = _URL_CREDENTIAL_RE.sub(r"\1[redacted]@", sanitized)
+    sanitized = _AUTHORIZATION_SECRET_RE.sub(r"\1: [redacted]", sanitized)
+    sanitized = _BEARER_SECRET_RE.sub("Bearer [redacted]", sanitized)
+    sanitized = _QUERY_SECRET_RE.sub(r"\1[redacted]", sanitized)
     return _KEY_VALUE_SECRET_RE.sub(r"\1\2[redacted]", sanitized)
 
 
@@ -370,11 +387,15 @@ def _is_hard_limit_error(exc: Exception) -> bool:
     error_message = _combined_error_text(exc).lower()
     if any(marker in error_message for marker in _HARD_QUOTA_MARKERS):
         return True
-    if "quota exceeded" in error_message and not any(
+    has_transient_hint = any(
         marker in error_message for marker in _TRANSIENT_RATE_MARKERS
-    ):
-        return _retry_delay_seconds(exc) is None
-    return False
+    ) or _retry_delay_seconds(exc) is not None
+    if has_transient_hint:
+        return False
+    return (
+        "quota exceeded" in error_message
+        or "exceeded your current quota" in error_message
+    )
 
 
 def _is_retryable_model_error(exc: Exception) -> bool:
